@@ -180,6 +180,8 @@ def plot_winding_scheme(
 
     add_region_outline(component.geometry.core, edgecolor="#333333", clip_on=False)
     add_region_outline(component.geometry.winding_window, edgecolor="#777777")
+    for shunt in component.geometry.shunts:
+        add_region_outline(shunt, edgecolor="#8c6d31", linestyle="--")
     for gap in component.geometry.air_gaps:
         if gap.center is not None and gap.size is not None:
             center = np.asarray(gap.center, dtype=float)

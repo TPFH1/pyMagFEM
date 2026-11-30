@@ -17,7 +17,7 @@ from model import (
 )
 
 
-def component_with_core(*, air_gaps=(), conductors=(), windings=()):
+def component_with_core(*, air_gaps=(), shunts=(), conductors=(), windings=()):
     return FEMModel(
         geometry=Geometry(
             core=Region(
@@ -30,6 +30,7 @@ def component_with_core(*, air_gaps=(), conductors=(), windings=()):
                 corners=[[1.0, -1.0], [3.0, -1.0], [1.0, 1.0], [3.0, 1.0]],
             ),
             air_gaps=list(air_gaps),
+            shunts=list(shunts),
         ),
         conductors=list(conductors),
         windings=list(windings),
@@ -47,6 +48,33 @@ def test_core_material_volume_excludes_window_and_air_gaps():
     assert summary.copper_volume_m3 == 0.0
     assert isinstance(summary, ComponentVolumeSummary)
     assert physical_volume_summary(component) == summary
+
+
+def test_core_material_volume_includes_shunts_inside_the_winding_window():
+    component = component_with_core(shunts=(
+        Region(
+            "shunt",
+            "ferrite",
+            [[1.5, -0.5], [2.5, -0.5], [1.5, 0.5], [2.5, 0.5]],
+        ),
+    ))
+
+    summary = component.physical_volume_summary()
+
+    assert summary.core_material_volume_m3 == pytest.approx((64.0 - 16.0 + 4.0) * pi)
+
+
+def test_model_json_defaults_shunt_material_to_core_material():
+    component = component_with_core()
+    data = asdict(component)
+    data["geometry"]["shunts"] = [{
+        "name": "shunt",
+        "corners": [[1.5, -0.5], [2.5, -0.5], [1.5, 0.5], [2.5, 0.5]],
+    }]
+
+    restored = normalize(data)
+
+    assert restored.geometry.shunts[0].material == "ferrite"
 
 
 def test_copper_volume_uses_turn_radius_and_litz_strand_area():

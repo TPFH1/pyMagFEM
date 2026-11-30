@@ -7,7 +7,7 @@ from enum import Enum
 from itertools import combinations, pairwise
 from math import ceil, floor, isfinite, pi, sqrt
 
-from .constructor import AirGapSpec, ConductorSpec, CoreSpec, InsulationSpec
+from .constructor import AirGapSpec, ConductorSpec, CoreSpec, InsulationSpec, MagneticShunt
 from .schema import Circuit, FEMModel, Geometry, Metadata, Region, TurnPlacement, Winding
 
 
@@ -239,6 +239,22 @@ class WindingSection:
 
 
 @dataclass(frozen=True)
+class WindowStackItem:
+    """One winding section or magnetic shunt and its spacing to the next item."""
+
+    element: WindingSection | MagneticShunt
+    spacing_after_m: float | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.element, (WindingSection, MagneticShunt)):
+            raise TypeError("window stack items must contain a winding section or magnetic shunt")
+        if self.spacing_after_m is not None and (
+            not isfinite(self.spacing_after_m) or self.spacing_after_m < 0.0
+        ):
+            raise ValueError("stack spacing must be finite and non-negative")
+
+
+@dataclass(frozen=True)
 class WindingSchemeLayout:
     """Resolved winding chambers and derived axisymmetric core-window bounds."""
 
@@ -250,6 +266,8 @@ class WindingSchemeLayout:
     insulation: InsulationSpec
     chamber_width_m: float
     chamber_height_m: float
+    magnetic_shunts: tuple[MagneticShunt, ...] = ()
+    spacing_m: tuple[float, ...] = ()
 
     @property
     def window_outer_radius_m(self) -> float:
@@ -299,14 +317,26 @@ class WindingSchemeLayout:
             assignments=self.assignments,
             insulation=self.insulation,
             air_gaps=air_gaps,
+            magnetic_shunts=self.magnetic_shunts,
             name=name,
         )
-        component.geometry.extra["winding_scheme"] = {
-            "name": self.scheme,
+        component.geometry.extra["window_stack"] = {
+            "scheme": self.scheme,
             "chamber_width_m": self.chamber_width_m,
             "chamber_height_m": self.chamber_height_m,
             "window_outer_radius_m": self.window_outer_radius_m,
             "window_height_m": self.window_height_m,
+            "spacing_m": list(self.spacing_m),
+            "magnetic_shunts": [
+                {
+                    "name": shunt.name,
+                    "inner_core_clearance_m": shunt.inner_core_clearance_m,
+                    "outer_core_clearance_m": shunt.outer_core_clearance_m,
+                    "height_m": shunt.height_m,
+                    "center_z_m": shunt.center_z_m,
+                }
+                for shunt in self.magnetic_shunts
+            ],
         }
         return component
 
@@ -353,6 +383,46 @@ class AxialStack:
             scheme="axial_top_to_bottom",
             sections=self.sections,
             split_ins=self.split_ins,
+            core_area=core_area,
+            windings=windings,
+            insulation=insulation,
+        )
+
+
+@dataclass(frozen=True)
+class WindowStack:
+    """Arrange winding sections and optional magnetic shunts in the window."""
+
+    scheme: str
+    items: Sequence[WindowStackItem]
+
+    def __post_init__(self) -> None:
+        if self.scheme not in {"axial_top_to_bottom", "radial_inside_to_outside"}:
+            raise ValueError(
+                "window stack scheme must be 'axial_top_to_bottom' "
+                "or 'radial_inside_to_outside'"
+            )
+        if not self.items:
+            raise ValueError("window stack must contain at least one item")
+        if self.items[-1].spacing_after_m is not None:
+            raise ValueError("the last window stack item cannot have spacing_after_m")
+        if self.scheme == "radial_inside_to_outside" and any(
+            isinstance(item.element, MagneticShunt) for item in self.items
+        ):
+            raise ValueError("magnetic shunts are only supported in axial window stacks")
+        if not any(isinstance(item.element, WindingSection) for item in self.items):
+            raise ValueError("window stack must contain at least one winding section")
+
+    def layout(
+        self,
+        *,
+        core_area: float,
+        windings: Sequence[WindingDefinition],
+        insulation: InsulationSpec,
+    ) -> WindingSchemeLayout:
+        return _layout_window_stack(
+            scheme=self.scheme,
+            items=self.items,
             core_area=core_area,
             windings=windings,
             insulation=insulation,
@@ -496,6 +566,210 @@ def _layout_winding_scheme(
         insulation=insulation,
         chamber_width_m=chamber_width,
         chamber_height_m=chamber_height,
+    )
+
+
+def _layout_window_stack(
+    *,
+    scheme: str,
+    items: Sequence[WindowStackItem],
+    core_area: float,
+    windings: Sequence[WindingDefinition],
+    insulation: InsulationSpec,
+) -> WindingSchemeLayout:
+    if scheme not in {"axial_top_to_bottom", "radial_inside_to_outside"}:
+        raise ValueError(f"unsupported window stack scheme: {scheme!r}")
+    if not items:
+        raise ValueError("a window stack must contain at least one item")
+    if items[-1].spacing_after_m is not None:
+        raise ValueError("the last window stack item cannot have spacing_after_m")
+    if scheme == "radial_inside_to_outside" and any(
+        isinstance(item.element, MagneticShunt) for item in items
+    ):
+        raise ValueError("magnetic shunts are only supported in axial window stacks")
+
+    winding_by_name = {winding.name: winding for winding in windings}
+    if len(winding_by_name) != len(windings) or not winding_by_name:
+        raise ValueError("windings must be non-empty and uniquely named")
+    insulation.validate_winding_count(len(windings))
+    winding_indices = {name: index for index, name in enumerate(winding_by_name)}
+    turn_insulation = {
+        winding.name: (
+            winding.turn_insulation
+            if winding.turn_insulation is not None
+            else insulation.winding_clearance(index, index)
+        )
+        for index, winding in enumerate(windings)
+    }
+
+    sections = [
+        item.element for item in items if isinstance(item.element, WindingSection)
+    ]
+    if not sections:
+        raise ValueError("window stack must contain at least one winding section")
+
+    conductor_counts = {name: 0 for name in winding_by_name}
+    paths_by_winding: dict[str, int] = {}
+    item_sizes: list[tuple[float, float]] = []
+    for item in items:
+        element = item.element
+        if isinstance(element, MagneticShunt):
+            item_sizes.append((0.0, element.height_m))
+            continue
+        winding = winding_by_name.get(element.winding)
+        if winding is None:
+            raise ValueError(f"unknown winding in window stack: {element.winding!r}")
+        conductor_counts[element.winding] += element.physical_conductor_count
+        paths = paths_by_winding.setdefault(element.winding, element.parallel_paths)
+        if paths != element.parallel_paths:
+            raise ValueError(
+                f"parallel_paths must match across sections for winding {element.winding!r}"
+            )
+        item_sizes.append(
+            _section_envelope(element, winding, turn_insulation[element.winding])
+        )
+
+    for winding in windings:
+        paths = paths_by_winding.get(winding.name)
+        expected = winding.turns * paths if paths is not None else -1
+        if conductor_counts[winding.name] != expected:
+            raise ValueError(
+                f"winding {winding.name!r} has {conductor_counts[winding.name]} "
+                f"section conductors; expected {expected} from turns and parallel_paths"
+            )
+
+    spacings = []
+    for index, (item, following) in enumerate(pairwise(items)):
+        first_section = item.element if isinstance(item.element, WindingSection) else None
+        second_section = (
+            following.element if isinstance(following.element, WindingSection) else None
+        )
+        if first_section is None or second_section is None:
+            if item.spacing_after_m is None:
+                raise ValueError(
+                    f"window stack spacing after item {index + 1} must be explicit "
+                    "when a magnetic shunt is adjacent"
+                )
+            spacings.append(item.spacing_after_m)
+            continue
+
+        spacings.append(
+            insulation.winding_clearance(
+                winding_indices[first_section.winding],
+                winding_indices[second_section.winding],
+            )
+            if item.spacing_after_m is None
+            else item.spacing_after_m
+        )
+
+    winding_items: list[tuple[int, WindingSection]] = []
+    for index, item in enumerate(items):
+        if isinstance(item.element, WindingSection):
+            winding_items.append((index, item.element))
+    for (first_index, first_section), (second_index, second_section) in pairwise(winding_items):
+        separation = sum(spacings[first_index:second_index])
+        separation += sum(
+            item_sizes[index][1]
+            for index in range(first_index + 1, second_index)
+            if isinstance(items[index].element, MagneticShunt)
+        )
+        required = insulation.winding_clearance(
+            winding_indices[first_section.winding],
+            winding_indices[second_section.winding],
+        )
+        if separation < required - 1e-12:
+            raise ValueError(
+                f"window stack separation between windings {first_section.winding!r} "
+                f"and {second_section.winding!r} is below the required winding insulation"
+            )
+
+    if not isfinite(core_area) or core_area <= 0.0:
+        raise ValueError("core_area must be finite and positive")
+    if scheme == "axial_top_to_bottom":
+        chamber_width = max(
+            width for item, (width, _) in zip(items, item_sizes, strict=True)
+            if isinstance(item.element, WindingSection)
+        )
+        chamber_height = sum(height for _, height in item_sizes) + sum(spacings)
+        split_direction = SplitDirection.VERTICAL
+    else:
+        chamber_width = sum(width for width, _ in item_sizes) + sum(spacings)
+        chamber_height = max(
+            height for item, (_, height) in zip(items, item_sizes, strict=True)
+            if isinstance(item.element, WindingSection)
+        )
+        split_direction = SplitDirection.HORIZONTAL
+
+    center_radius = sqrt(core_area / pi)
+    window_outer_radius = (
+        center_radius + insulation.c2w_left + chamber_width + insulation.c2w_right
+    )
+    window_height = chamber_height + insulation.c2w_top + insulation.c2w_bottom
+    core = core_for_window(
+        core_area=core_area,
+        window_outer_radius=window_outer_radius,
+        window_half_height=window_height / 2.0,
+    )
+    root = initial_chamber(core, insulation)
+
+    section_chambers: list[Chamber] = []
+    resolved_shunts: list[MagneticShunt] = []
+    if scheme == "axial_top_to_bottom":
+        item_top = root.z_max
+        for index, (item, (_, height)) in enumerate(
+            zip(items, item_sizes, strict=True)
+        ):
+            item_center_z = item_top - height / 2.0
+            if isinstance(item.element, WindingSection):
+                section_chambers.append(Chamber(
+                    name=f"{root.name}.{index + 1}",
+                    r_min=root.r_min,
+                    r_max=root.r_max,
+                    z_min=item_top - height,
+                    z_max=item_top,
+                    parent=root.name,
+                ))
+            else:
+                shunt = item.element.at_center_z(item_center_z)
+                shunt.to_region(core)
+                resolved_shunts.append(shunt)
+            item_top -= height
+            if index < len(spacings):
+                item_top -= spacings[index]
+    else:
+        item_left = root.r_min
+        for index, (item, (width, _)) in enumerate(
+            zip(items, item_sizes, strict=True)
+        ):
+            section_chambers.append(Chamber(
+                name=f"{root.name}.{index + 1}",
+                r_min=item_left,
+                r_max=item_left + width,
+                z_min=root.z_min,
+                z_max=root.z_max,
+                parent=root.name,
+            ))
+            item_left += width
+            if index < len(spacings):
+                item_left += spacings[index]
+
+    root.split_direction = split_direction
+    root.children = section_chambers
+    assignments = tuple(
+        section.to_assignment(chamber)
+        for section, chamber in zip(sections, section_chambers, strict=True)
+    )
+    return WindingSchemeLayout(
+        scheme=scheme,
+        core=core,
+        root_chamber=root,
+        windings=tuple(windings),
+        assignments=assignments,
+        insulation=insulation,
+        chamber_width_m=chamber_width,
+        chamber_height_m=chamber_height,
+        magnetic_shunts=tuple(resolved_shunts),
+        spacing_m=tuple(spacings),
     )
 
 
@@ -812,6 +1086,7 @@ def build_chambered_model(
     assignments: Sequence[ChamberWindingAssignment],
     insulation: InsulationSpec,
     air_gaps: Sequence[AirGapSpec] = (),
+    magnetic_shunts: Sequence[MagneticShunt] = (),
     name: str = "chambered magnetic component",
 ) -> FEMModel:
     """Compile chamber assignments to explicit physical conductor placements."""
@@ -932,9 +1207,37 @@ def build_chambered_model(
         "c2w_top": insulation.c2w_top,
         "c2w_bottom": insulation.c2w_bottom,
     }
+    shunt_regions = []
+    shunt_bounds = []
+    for shunt in magnetic_shunts:
+        region = shunt.to_region(core)
+        bounds = (
+            region.corners[0][0],
+            region.corners[1][0],
+            region.corners[0][1],
+            region.corners[2][1],
+        )
+        for previous in shunt_bounds:
+            radial_overlap = min(bounds[1], previous[1]) - max(bounds[0], previous[0])
+            axial_overlap = min(bounds[3], previous[3]) - max(bounds[2], previous[2])
+            if radial_overlap > 1e-12 and axial_overlap > 1e-12:
+                raise ValueError("magnetic shunts must not overlap")
+        for assignment in assignments:
+            chamber = leaves[assignment.chamber.name]
+            radial_overlap = min(bounds[1], chamber.r_max) - max(bounds[0], chamber.r_min)
+            axial_overlap = min(bounds[3], chamber.z_max) - max(bounds[2], chamber.z_min)
+            if radial_overlap > 1e-12 and axial_overlap > 1e-12:
+                raise ValueError(
+                    f"magnetic shunt {shunt.name!r} overlaps winding chamber "
+                    f"{chamber.name!r}"
+                )
+        shunt_bounds.append(bounds)
+        shunt_regions.append(region)
+
     geometry = Geometry(
         core=core_region,
         air_gaps=_air_gap_regions(air_gaps, core),
+        shunts=shunt_regions,
         winding_window=window_region,
         extra={
             "chamber_layout": {

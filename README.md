@@ -112,6 +112,60 @@ This assumes perfect equal sharing, not an electrical network solution for
 unequal branch currents or circulating currents. Physical bundle placements
 must be divisible by the parallel-path count.
 
+### Window Stacks and Magnetic Shunts
+
+Use `WindowStack` when winding sections and magnetic shunts need a shared,
+ordered placement. The stack scheme selects axial top-to-bottom or radial
+inside-to-outside order. Each item's optional `spacing_after_m` sets its gap
+to the next item. When two windings are adjacent and no gap is supplied, the
+corresponding `InsulationSpec.w2w_matrix` value is used; an explicit
+winding-to-winding gap must be at least that value. Gaps next to a shunt must
+be supplied explicitly. When a shunt separates two winding sections, the
+shunt height plus all intervening spacings must meet the corresponding
+winding-to-winding minimum.
+
+Magnetic shunts are supported only in axial stacks. Their radial clearances
+are measured from the inner and outer core boundaries; zero clearance means
+the shunt shares that boundary with the core. Stack order determines the
+shunt's vertical position, and its material defaults to the main core's
+material.
+
+```python
+window_stack = model.WindowStack(
+    scheme="axial_top_to_bottom",
+    items=(
+        model.WindowStackItem(
+            model.WindingSection(
+                "primary", conductor_count=primary_turns, parallel_paths=1,
+                layers=1,
+            ),
+            spacing_after_m=primary_to_shunt_spacing_m,
+        ),
+        model.WindowStackItem(
+            model.MagneticShunt(
+                name="magnetic_shunt_1",
+                inner_core_clearance_m=inner_shunt_clearance_m,
+                outer_core_clearance_m=outer_shunt_clearance_m,
+                height_m=shunt_height_m,
+            ),
+            spacing_after_m=shunt_to_secondary_spacing_m,
+        ),
+        model.WindowStackItem(
+            model.WindingSection(
+                "secondary", conductor_count=secondary_turns, parallel_paths=1,
+                layers=1,
+            ),
+        ),
+    ),
+)
+layout = window_stack.layout(
+    core_area=core_area_m2,
+    windings=windings,
+    insulation=insulation,
+)
+component = layout.build_model()
+```
+
 Litz wires use the existing `fem.litz` Meeker model. Specify `construction="litz"`,
 `strands`, and the bare `strand_diameter` on a `RoundConductor`. The high-level
 simulation derives each wire's fill factor from its strand and envelope areas.

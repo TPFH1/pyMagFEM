@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 
-from fem import plot_winding_scheme
+from fem import build_mesh, plot_winding_scheme
 from model import (
     AirGapSpec,
     Align,
@@ -15,6 +15,7 @@ from model import (
     CoreSpec,
     Distribute,
     InsulationSpec,
+    MagneticShunt,
     RadialStack,
     RectangularConductor,
     RoundConductor,
@@ -23,6 +24,8 @@ from model import (
     WindingSchemeLayout,
     WindingSection,
     WindingStart,
+    WindowStack,
+    WindowStackItem,
     build_chambered_model,
     core_for_window,
     initial_chamber,
@@ -347,6 +350,140 @@ def test_integer_conductor_counts_split_parallel_paths_across_axial_sections():
     assert [turn.metadata["turn_index"] for turn in secondary.turns] == [0, 0, 1, 1, 2, 2]
     assert [turn.current_fraction for turn in secondary.turns] == [0.5] * 6
     assert [circuit.turns for circuit in component.circuits] == [12, 3]
+
+
+def test_axial_window_stack_places_magnetic_shunt_and_respects_individual_spacing():
+    conductor = RoundConductor("wire", radius=0.001)
+    windings = (
+        WindingDefinition("primary", conductor, turns=1),
+        WindingDefinition("secondary", conductor, turns=1),
+    )
+    insulation = InsulationSpec(
+        c2w_left=0.001,
+        c2w_right=0.001,
+        c2w_top=0.001,
+        c2w_bottom=0.001,
+        w2w_matrix=[[0.0, 0.001], [0.001, 0.0]],
+    )
+    stack = WindowStack(
+        scheme="axial_top_to_bottom",
+        items=(
+            WindowStackItem(
+                WindingSection("secondary", conductor_count=1),
+                spacing_after_m=0.001,
+            ),
+            WindowStackItem(MagneticShunt(
+                "shunt",
+                inner_core_clearance_m=0.0,
+                outer_core_clearance_m=0.0,
+                height_m=0.002,
+            ), spacing_after_m=0.002),
+            WindowStackItem(WindingSection("primary", conductor_count=1)),
+        ),
+    )
+
+    layout = stack.layout(core_area=100e-6, windings=windings, insulation=insulation)
+    component = layout.build_model()
+    shunt = component.geometry.shunts[0]
+
+    assert len(component.geometry.shunts) == 1
+    assert shunt.material == component.geometry.core.material
+    assert shunt.corners[0][0] == pytest.approx(component.geometry.winding_window.corners[0][0])
+    assert shunt.corners[1][0] == pytest.approx(component.geometry.winding_window.corners[1][0])
+    assert (shunt.corners[0][1] + shunt.corners[2][1]) / 2.0 == pytest.approx(0.0005)
+    assert layout.spacing_m == pytest.approx((0.001, 0.002))
+
+
+def test_window_stack_rejects_subminimum_winding_spacing_and_radial_shunts():
+    conductor = RoundConductor("wire", radius=0.001)
+    windings = (
+        WindingDefinition("primary", conductor, turns=1),
+        WindingDefinition("secondary", conductor, turns=1),
+    )
+    insulation = InsulationSpec(w2w_matrix=[[0.0, 0.001], [0.001, 0.0]])
+    with pytest.raises(ValueError, match="below the required winding insulation"):
+        WindowStack(
+            scheme="axial_top_to_bottom",
+            items=(
+                WindowStackItem(
+                    WindingSection("secondary", conductor_count=1),
+                    spacing_after_m=0.0005,
+                ),
+                WindowStackItem(WindingSection("primary", conductor_count=1)),
+            ),
+        ).layout(core_area=100e-6, windings=windings, insulation=insulation)
+
+    with pytest.raises(ValueError, match="below the required winding insulation"):
+        WindowStack(
+            scheme="axial_top_to_bottom",
+            items=(
+                WindowStackItem(
+                    WindingSection("secondary", conductor_count=1),
+                    spacing_after_m=0.001,
+                ),
+                WindowStackItem(
+                    MagneticShunt("shunt", 0.0, 0.0, 0.002),
+                    spacing_after_m=0.001,
+                ),
+                WindowStackItem(WindingSection("primary", conductor_count=1)),
+            ),
+        ).layout(
+            core_area=100e-6,
+            windings=windings,
+            insulation=InsulationSpec(w2w_matrix=[[0.0, 0.01], [0.01, 0.0]]),
+        )
+
+    with pytest.raises(ValueError, match="only supported in axial"):
+        WindowStack(
+            scheme="radial_inside_to_outside",
+            items=(
+                WindowStackItem(WindingSection("primary", conductor_count=1)),
+                WindowStackItem(MagneticShunt(
+                    "shunt", 0.0, 0.0, 0.002,
+                )),
+            ),
+        )
+
+
+def test_window_stack_magnetic_shunt_is_meshed_as_core_material():
+    conductor = RoundConductor("wire", radius=0.001)
+    windings = (WindingDefinition("primary", conductor, turns=1),)
+    insulation = InsulationSpec(
+        c2w_left=0.001,
+        c2w_right=0.001,
+        c2w_top=0.001,
+        c2w_bottom=0.001,
+    )
+    layout = WindowStack(
+        scheme="axial_top_to_bottom",
+        items=(
+            WindowStackItem(
+                WindingSection("primary", conductor_count=1),
+                spacing_after_m=0.001,
+            ),
+            WindowStackItem(MagneticShunt(
+                "shunt",
+                inner_core_clearance_m=0.0005,
+                outer_core_clearance_m=0.0005,
+                height_m=0.002,
+            )),
+        ),
+    ).layout(core_area=100e-6, windings=windings, insulation=insulation)
+    component = layout.build_model()
+    mesh = build_mesh(component, max_size=0.0015)
+    centroids = mesh.points[mesh.triangles].mean(axis=1)
+    shunt = component.geometry.shunts[0]
+    r_min = shunt.corners[0][0]
+    r_max = shunt.corners[1][0]
+    z_min = shunt.corners[0][1]
+    z_max = shunt.corners[2][1]
+    inside_shunt = (
+        (centroids[:, 0] > r_min) & (centroids[:, 0] < r_max)
+        & (centroids[:, 1] > z_min) & (centroids[:, 1] < z_max)
+    )
+
+    assert inside_shunt.any()
+    assert np.all(mesh.regions[inside_shunt] == "core")
 
 
 @pytest.mark.parametrize(

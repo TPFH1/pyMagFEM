@@ -104,6 +104,12 @@ def _classify(points: np.ndarray, triangles: np.ndarray, g: dict[str, Any]) -> n
         radial_max = window[0] if float(width) <= 0.0 else float(center[0]) + float(width) / 2.0
         regions[(np.abs(cent[:, 1] - float(center[1])) <= float(length) / 2) &
                 (cent[:, 0] >= radial_min) & (cent[:, 0] <= radial_max)] = "air"
+    for corners in g.get("p_shunt_corners", []):
+        shunt = _bounds(corners)
+        regions[
+            (cent[:, 0] >= shunt[0]) & (cent[:, 0] <= shunt[1])
+            & (cent[:, 1] >= shunt[2]) & (cent[:, 1] <= shunt[3])
+        ] = "core"
     shapes, widths, heights, radii = _conductor_dimensions(g)
     for center, shape, width, height, radius in zip(
         g["p_cond_center_1"], shapes, widths, heights, radii
@@ -182,6 +188,16 @@ def _build_pygmsh(
                 g["p_air_gap_center"], widths, g["lengths_air_gap"]
             )
         ]
+        shunt_surfaces = []
+        for corners in g.get("p_shunt_corners", []):
+            shunt = _bounds(corners)
+            shunt_surfaces.append(
+                geom.add_rectangle(
+                    [shunt[0], shunt[2], 0.0],
+                    shunt[1] - shunt[0],
+                    shunt[3] - shunt[2],
+                )
+            )
         shapes, widths, heights, radii = _conductor_dimensions(g)
         windings = []
         for c, shape, width, height, radius in zip(
@@ -199,7 +215,10 @@ def _build_pygmsh(
                 windings.append(geom.add_disk([float(c[0]), float(c[1]), 0.0], float(radius)))
         # Fragment the complete set in one operation.  This removes each
         # source surface and leaves one non-overlapping OCC surface per region.
-        geom.boolean_fragments(outer_surface, [window_surface, *gap_surfaces, *windings])
+        geom.boolean_fragments(
+            outer_surface,
+            [window_surface, *gap_surfaces, *shunt_surfaces, *windings],
+        )
         if conductor_size is not None and conductor_size <= 0:
             raise ValueError("conductor_size must be positive")
         if conductor_geometry_size is not None and conductor_geometry_size <= 0:

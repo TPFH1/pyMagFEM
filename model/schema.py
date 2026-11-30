@@ -255,6 +255,7 @@ class FEMModel:
             "core_type": self.geometry.core.extra.get("core_type", "Single"),
             "p_outer": self.geometry.core.corners,
             "p_ww": self.geometry.winding_window.corners,
+            "p_shunt_corners": [shunt.corners for shunt in self.geometry.shunts],
             "p_air_gap_center": [g.center for g in gaps if g.center is not None],
             "widths_air_gap": [float((g.size or [0, 0])[0]) for g in gaps],
             "lengths_air_gap": [float((g.size or [0, 0])[1]) for g in gaps],
@@ -323,6 +324,7 @@ def normalize(source: str | Path | Mapping[str, Any] | FEMModel) -> FEMModel:
         g = data.get("geometry", {})
         core = _region(g.get("core", {}), "core", "core")
         window = _region(g.get("winding_window", g.get("window", {})), "winding_window")
+        core_material = core.material
         gaps = [_region(x, f"air_gap_{i + 1}") for i, x in enumerate(g.get("air_gaps", []))]
         geometry_extra = dict(g.get("extra", {}))
         geometry_extra.update({
@@ -336,7 +338,10 @@ def normalize(source: str | Path | Mapping[str, Any] | FEMModel) -> FEMModel:
             g.get("coordinate_system", "axisymmetric_rz"),
             core,
             gaps,
-            [_region(x, f"shunt_{i + 1}") for i, x in enumerate(g.get("shunts", []))],
+            [
+                _region(x, f"shunt_{i + 1}", core_material)
+                for i, x in enumerate(g.get("shunts", []))
+            ],
             window,
             geometry_extra,
         )
@@ -413,6 +418,50 @@ def validate(model: FEMModel | Mapping[str, Any]) -> FEMModel:
         raise ValueError("geometry.core.corners is required")
     if model.geometry.winding_window is None or not model.geometry.winding_window.corners:
         raise ValueError("geometry.winding_window.corners is required")
+    core = model.geometry.core
+    window = model.geometry.winding_window
+    window_bounds = (
+        min(point[0] for point in window.corners),
+        max(point[0] for point in window.corners),
+        min(point[1] for point in window.corners),
+        max(point[1] for point in window.corners),
+    )
+    shunt_bounds = []
+    for shunt in model.geometry.shunts:
+        if shunt.material != core.material:
+            raise ValueError(
+                f"magnetic shunt {shunt.name!r} must use the core material "
+                f"{core.material!r}"
+            )
+        if len(shunt.corners) < 4 or any(len(point) < 2 for point in shunt.corners):
+            raise ValueError(f"magnetic shunt {shunt.name!r} requires rectangular corners")
+        coordinates = [
+            (float(point[0]), float(point[1]))
+            for point in shunt.corners
+        ]
+        if not all(isfinite(value) for point in coordinates for value in point):
+            raise ValueError(f"magnetic shunt {shunt.name!r} corners must be finite")
+        bounds = (
+            min(point[0] for point in coordinates),
+            max(point[0] for point in coordinates),
+            min(point[1] for point in coordinates),
+            max(point[1] for point in coordinates),
+        )
+        if (
+            bounds[0] < window_bounds[0]
+            or bounds[1] > window_bounds[1]
+            or bounds[2] < window_bounds[2]
+            or bounds[3] > window_bounds[3]
+            or bounds[0] >= bounds[1]
+            or bounds[2] >= bounds[3]
+        ):
+            raise ValueError(f"magnetic shunt {shunt.name!r} must fit inside the winding window")
+        for previous in shunt_bounds:
+            radial_overlap = min(bounds[1], previous[1]) - max(bounds[0], previous[0])
+            axial_overlap = min(bounds[3], previous[3]) - max(bounds[2], previous[2])
+            if radial_overlap > 1e-12 and axial_overlap > 1e-12:
+                raise ValueError("magnetic shunts must not overlap")
+        shunt_bounds.append(bounds)
     if not model.conductors and model.windings:
         raise ValueError("at least one conductor is required for windings")
     circuit_names = {c.name for c in model.circuits}

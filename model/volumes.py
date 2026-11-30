@@ -66,6 +66,20 @@ def _core_material_volume_m3(component: FEMModel) -> float:
 
     volume = _axisymmetric_rectangle_volume(outer_bounds)
     volume -= _axisymmetric_rectangle_volume(window_bounds)
+    shunt_bounds = []
+    for shunt in geometry.shunts:
+        bounds = _bounds(shunt.corners, shunt.name)
+        if (
+            bounds[0] < window_bounds[0]
+            or bounds[1] > window_bounds[1]
+            or bounds[2] < window_bounds[2]
+            or bounds[3] > window_bounds[3]
+        ):
+            raise ValueError(f"magnetic shunt {shunt.name!r} must fit inside the winding window")
+        if any(_intersection_area(bounds, previous) > 0.0 for previous in shunt_bounds):
+            raise ValueError("magnetic shunts must not overlap when calculating core material volume")
+        shunt_bounds.append(bounds)
+        volume += _axisymmetric_rectangle_volume(bounds)
     gap_bounds = []
     for gap in geometry.air_gaps:
         if gap.center is None or len(gap.center) < 2:

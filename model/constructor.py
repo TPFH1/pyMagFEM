@@ -372,6 +372,59 @@ class AirGapSpec:
 
 
 @dataclass(frozen=True)
+class MagneticShunt:
+    """Rectangular magnetic material placed in the axial window stack."""
+
+    name: str
+    inner_core_clearance_m: float
+    outer_core_clearance_m: float
+    height_m: float
+    center_z_m: float | None = None
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            raise ValueError("magnetic shunt name must be non-empty")
+        clearances = (self.inner_core_clearance_m, self.outer_core_clearance_m)
+        if not all(isfinite(value) and value >= 0.0 for value in clearances):
+            raise ValueError("magnetic shunt clearances must be finite and non-negative")
+        if not isfinite(self.height_m) or self.height_m <= 0.0:
+            raise ValueError("magnetic shunt height must be finite and positive")
+        if self.center_z_m is not None and not isfinite(self.center_z_m):
+            raise ValueError("magnetic shunt center_z_m must be finite")
+
+    def at_center_z(self, center_z_m: float) -> MagneticShunt:
+        return MagneticShunt(
+            name=self.name,
+            inner_core_clearance_m=self.inner_core_clearance_m,
+            outer_core_clearance_m=self.outer_core_clearance_m,
+            height_m=self.height_m,
+            center_z_m=center_z_m,
+        )
+
+    def to_region(self, core: CoreSpec) -> Region:
+        if self.center_z_m is None:
+            raise ValueError("magnetic shunt vertical position must be resolved by a window stack")
+        r_min = core.window_inner_radius + self.inner_core_clearance_m
+        r_max = core.window_outer_radius - self.outer_core_clearance_m
+        z_min = self.center_z_m - self.height_m / 2.0
+        z_max = self.center_z_m + self.height_m / 2.0
+        if r_min >= r_max:
+            raise ValueError("magnetic shunt clearances leave no positive radial width")
+        if z_min < -core.window_half_height or z_max > core.window_half_height:
+            raise ValueError(f"magnetic shunt {self.name!r} must fit inside the winding window")
+        return Region(
+            name=self.name,
+            material=core.material,
+            corners=[
+                [r_min, z_min],
+                [r_max, z_min],
+                [r_min, z_max],
+                [r_max, z_max],
+            ],
+        )
+
+
+@dataclass(frozen=True)
 class InsulationSpec:
     """Core clearances and winding-to-winding insulation distances in metres.
 

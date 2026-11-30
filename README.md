@@ -95,6 +95,8 @@ winding-layer count within that section, not the number of chambers or the
 number of parallel paths. The wrappers return both usable chamber dimensions
 and physical window dimensions; core-to-winding clearances are included when
 the physical window is sized.
+Child-chamber containment allows an absolute tolerance of `1e-12` m for
+floating-point roundoff; larger excursions beyond the parent remain errors.
 
 Electrical turn counts are defined once by `WindingDefinition` and apportioned
 across its sections. Each section specifies an integer `conductor_count` (the

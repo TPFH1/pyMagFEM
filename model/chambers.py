@@ -926,8 +926,10 @@ def _leaf_chambers(root: Chamber) -> dict[str, Chamber]:
             leaves[chamber.name] = chamber
             return
         for child in chamber.children:
-            if (child.r_min < chamber.r_min or child.r_max > chamber.r_max
-                    or child.z_min < chamber.z_min or child.z_max > chamber.z_max):
+            if (child.r_min < chamber.r_min - 1e-12
+                    or child.r_max > chamber.r_max + 1e-12
+                    or child.z_min < chamber.z_min - 1e-12
+                    or child.z_max > chamber.z_max + 1e-12):
                 raise ValueError(f"child chamber {child.name!r} exceeds its parent bounds")
         for first, second in combinations(chamber.children, 2):
             overlaps_r = min(first.r_max, second.r_max) - max(first.r_min, second.r_min)

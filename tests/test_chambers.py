@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from dataclasses import asdict
 
 import matplotlib.pyplot as plt
@@ -218,6 +219,40 @@ def small_winding_layout():
         chamber_width_m=chamber.r_max - chamber.r_min,
         chamber_height_m=chamber.z_max - chamber.z_min,
     )
+
+
+@pytest.mark.parametrize(
+    ("bound", "direction"),
+    [("r_min", -1), ("r_max", 1), ("z_min", -1), ("z_max", 1)],
+)
+@pytest.mark.parametrize(
+    ("excess_m", "accepted"),
+    [(None, True), (5e-13, True), (2e-12, False)],
+)
+def test_child_chamber_containment_allows_roundoff_but_rejects_overflow(
+    bound, direction, excess_m, accepted,
+):
+    layout = small_winding_layout()
+    root = layout.root_chamber
+    child = Chamber("child", *root.bounds, parent=root.name)
+    boundary = getattr(root, bound)
+    setattr(
+        child, bound,
+        np.nextafter(boundary, direction * np.inf)
+        if excess_m is None else boundary + direction * excess_m,
+    )
+    root.children = [child]
+    expectation = nullcontext() if accepted else pytest.raises(
+        ValueError, match="child chamber 'child' exceeds its parent bounds",
+    )
+    with expectation:
+        build_chambered_model(
+            core=layout.core,
+            windings=layout.windings,
+            root_chamber=root,
+            assignments=(ChamberWindingAssignment(child, "primary", conductor_count=1),),
+            insulation=layout.insulation,
+        )
 
 
 def test_layout_builds_air_gaps_from_catalog_positions():

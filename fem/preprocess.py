@@ -302,30 +302,20 @@ def _build_pygmsh(
                 fields.append(threshold)
 
             if physics_adaptive:
+                def add_corner_refinement(r: float, z: float) -> None:
+                    corner_field = gmsh.model.mesh.field.add("Ball")
+                    gmsh.model.mesh.field.setNumber(corner_field, "XCenter", r)
+                    gmsh.model.mesh.field.setNumber(corner_field, "YCenter", z)
+                    gmsh.model.mesh.field.setNumber(corner_field, "ZCenter", 0.0)
+                    gmsh.model.mesh.field.setNumber(corner_field, "Radius", h)
+                    gmsh.model.mesh.field.setNumber(corner_field, "VIn", 0.25 * h)
+                    gmsh.model.mesh.field.setNumber(corner_field, "VOut", h)
+                    fields.append(corner_field)
+
                 # The winding-window corners are the core's inner corners in
                 # this geometry and are the main flux-accumulation locations.
                 for corner in g["p_ww"]:
-                    corner_field = gmsh.model.mesh.field.add("Ball")
-                    radius = 1.0 * h
-                    gmsh.model.mesh.field.setNumber(
-                        corner_field, "XCenter", float(corner[0])
-                    )
-                    gmsh.model.mesh.field.setNumber(
-                        corner_field, "YCenter", float(corner[1])
-                    )
-                    gmsh.model.mesh.field.setNumber(
-                        corner_field, "ZCenter", 0.0
-                    )
-                    gmsh.model.mesh.field.setNumber(
-                        corner_field, "Radius", radius
-                    )
-                    gmsh.model.mesh.field.setNumber(
-                        corner_field, "VIn", 0.25 * h
-                    )
-                    gmsh.model.mesh.field.setNumber(
-                        corner_field, "VOut", h
-                    )
-                    fields.append(corner_field)
+                    add_corner_refinement(float(corner[0]), float(corner[1]))
 
                 # Only the window-facing gap corners control the relevant
                 # fringing field. The axis-side corners at r=0 are not
@@ -348,27 +338,13 @@ def _build_pygmsh(
                         float(center[1]) - float(length) / 2.0,
                         float(center[1]) + float(length) / 2.0,
                     ):
-                        gap_field = gmsh.model.mesh.field.add("Ball")
-                        radius = 1.0 * h
-                        gmsh.model.mesh.field.setNumber(
-                            gap_field, "XCenter", gap_inner_radius
-                        )
-                        gmsh.model.mesh.field.setNumber(
-                            gap_field, "YCenter", z
-                        )
-                        gmsh.model.mesh.field.setNumber(
-                            gap_field, "ZCenter", 0.0
-                        )
-                        gmsh.model.mesh.field.setNumber(
-                            gap_field, "Radius", radius
-                        )
-                        gmsh.model.mesh.field.setNumber(
-                            gap_field, "VIn", 0.25 * h
-                        )
-                        gmsh.model.mesh.field.setNumber(
-                            gap_field, "VOut", h
-                        )
-                        fields.append(gap_field)
+                        add_corner_refinement(gap_inner_radius, z)
+
+                for corners in g.get("p_shunt_corners", []):
+                    r_min, r_max, z_min, z_max = _bounds(corners)
+                    for r in (r_min, r_max):
+                        for z in (z_min, z_max):
+                            add_corner_refinement(r, z)
 
             if conductor_size is not None or conductor_geometry_size is not None:
                 conductor_surfaces = []

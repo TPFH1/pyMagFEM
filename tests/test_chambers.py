@@ -470,7 +470,8 @@ def test_window_stack_magnetic_shunt_is_meshed_as_core_material():
         ),
     ).layout(core_area=100e-6, windings=windings, insulation=insulation)
     component = layout.build_model()
-    mesh = build_mesh(component, max_size=0.0015)
+    max_size = 0.0015
+    mesh = build_mesh(component, max_size=max_size, physics_adaptive=True)
     centroids = mesh.points[mesh.triangles].mean(axis=1)
     shunt = component.geometry.shunts[0]
     r_min = shunt.corners[0][0]
@@ -484,6 +485,22 @@ def test_window_stack_magnetic_shunt_is_meshed_as_core_material():
 
     assert inside_shunt.any()
     assert np.all(mesh.regions[inside_shunt] == "core")
+
+    edges = np.unique(np.sort(np.concatenate((
+        mesh.triangles[:, [0, 1]],
+        mesh.triangles[:, [1, 2]],
+        mesh.triangles[:, [2, 0]],
+    )), axis=1), axis=0)
+    edge_lengths = np.linalg.norm(
+        mesh.points[edges[:, 0]] - mesh.points[edges[:, 1]],
+        axis=1,
+    )
+    for corner in shunt.corners:
+        corner_rz = np.asarray(corner[:2], dtype=float)
+        node_index = int(np.argmin(np.linalg.norm(mesh.points - corner_rz, axis=1)))
+        assert np.linalg.norm(mesh.points[node_index] - corner_rz) < 1e-9
+        incident_edge_lengths = edge_lengths[np.any(edges == node_index, axis=1)]
+        assert np.max(incident_edge_lengths) <= 0.5 * max_size + 1e-12
 
 
 @pytest.mark.parametrize(

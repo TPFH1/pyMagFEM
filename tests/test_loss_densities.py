@@ -112,6 +112,7 @@ def test_loss_plots_and_integrals_share_linear_and_nonlinear_decomposition(mixed
     assert np.all(densities.electrical[:2] > 0.)
     volumes = element_volumes(mesh)
     magnetic, electrical, total = result.core_losses()
+    np.testing.assert_allclose(result.core_losses(domain="main_core"), (magnetic, electrical, total))
     assert magnetic == pytest.approx(np.dot(volumes[:2], densities.magnetic[:2]))
     assert electrical == pytest.approx(np.dot(volumes[:2], densities.electrical[:2]))
     assert total == pytest.approx(magnetic + electrical)
@@ -148,6 +149,52 @@ def test_conductor_properties_are_resolved_once_and_preserved(mixed_case):
     np.testing.assert_array_equal(before.total, after.total)
     result.litz_properties["conductor_0"] = LitzProperties(MU0, 10.+2.j, 1/(10.+2.j), 1.)
     np.testing.assert_allclose(result.loss_densities().electrical[2:4], 5.)
+
+
+@pytest.mark.parametrize("nonlinear", [False, True])
+def test_core_loss_domains_partition_main_core_and_named_shunts(mixed_case, nonlinear):
+    component, mesh = mixed_case
+    mesh.regions[6:] = "core"
+    mesh.geometry.update(
+        p_shunt_corners=[
+            [[1.5, 0.], [2., 0.], [1.5, .5], [2., .5]],
+            [[2., 1.], [3., 1.], [2., 2.], [3., 2.]],
+        ],
+        shunt_names=["inner", "outer"],
+    )
+    domains = mesh.core_domains()
+    np.testing.assert_array_equal(domains["main_core"], [1])
+    np.testing.assert_array_equal(domains["shunt:inner"], [0])
+    np.testing.assert_array_equal(domains["shunt:outer"], [6, 7])
+    material = NonlinearCoreMaterial(
+        lambda b: 2000. / (1. + b) - 100.j, 2. + 3.j, 90., 50e3,
+    ) if nonlinear else None
+    result = FrequencyDomainResult.from_solution(
+        component, mesh, np.arange(len(mesh.points), dtype=complex) * .01,
+        {"conductor_0": np.full(8, 1000.), "conductor_1": np.full(8, 2000.)},
+        nonlinear_materials={"core": material} if material else None,
+    )
+    densities = result.loss_densities()
+    volumes = element_volumes(mesh)
+    parts = []
+    for domain, elements in domains.items():
+        losses = result.core_losses(domain=domain)
+        expected = (
+            np.dot(volumes[elements], densities.magnetic[elements]),
+            np.dot(volumes[elements], densities.electrical[elements]),
+        )
+        np.testing.assert_allclose(losses, (*expected, sum(expected)))
+        parts.append(losses)
+    np.testing.assert_allclose(np.sum(parts, axis=0), result.core_losses())
+    with pytest.raises(ValueError, match="unknown core loss domain"):
+        result.core_losses(domain="missing_shunt")
+    del mesh.geometry["shunt_names"]
+    fallback_domains = mesh.core_domains()
+    np.testing.assert_array_equal(fallback_domains["shunt:shunt_1"], domains["shunt:inner"])
+    np.testing.assert_array_equal(fallback_domains["shunt:shunt_2"], domains["shunt:outer"])
+    mesh.geometry["shunt_names"] = ["duplicate", "duplicate"]
+    with pytest.raises(ValueError, match="unique non-empty name"):
+        mesh.core_domains()
 
 
 def test_invalid_litz_metadata_is_not_treated_as_solid(mixed_case):

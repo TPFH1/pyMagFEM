@@ -232,12 +232,14 @@ class FrequencyDomainResult:
             for elements in [np.asarray(indices, dtype=int)]
         }
 
-    def core_losses(self) -> tuple[float, float, float]:
+    def core_losses(self, *, domain: str = "all") -> tuple[float, float, float]:
         """Return integrated magnetic, electrical, and total core losses in watts.
 
         Retained complex linear properties already contain their loss angles.
         A nonlinear material instead supplies local permeability and core
         conductivity, using the same evaluator as the density plots.
+        ``domain`` selects ``"all"`` ferrite, ``"main_core"`` excluding
+        shunts, or one named ``"shunt:<name>"``. It does not change the solve.
         """
         core_material = _material_map(self.model).get(
             self.model.geometry.core.material
@@ -265,6 +267,7 @@ class FrequencyDomainResult:
             nonlinear_material=self._core_nonlinear_material(),
             core_permeability=MU0 * self.relative_permeability["core"],
             core_conductivity=self.core_conductivity,
+            domain=domain,
         )
 
     def winding_losses(self) -> dict[str, WindingLosses]:

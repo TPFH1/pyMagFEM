@@ -35,6 +35,40 @@ class AxisymmetricMesh:
     def elements(self) -> np.ndarray:
         return self.triangles
 
+    def core_domains(self) -> dict[str, np.ndarray]:
+        """Return disjoint ferrite element indices for main core and named shunts.
+
+        Shunt keys are ``shunt:<name>``. Material tags remain ``core`` for
+        every ferrite domain, including shunts touching the main core.
+        Older geometry mappings without names use ``shunt_1``, ``shunt_2``, etc.
+        """
+        corners = self.geometry.get("p_shunt_corners", [])
+        names = self.geometry.get(
+            "shunt_names", [f"shunt_{index + 1}" for index in range(len(corners))],
+        )
+        if (
+            len(names) != len(corners)
+            or any(not isinstance(name, str) or not name for name in names)
+            or len(set(names)) != len(names)
+        ):
+            raise ValueError("shunt_names must contain one unique non-empty name per shunt")
+        core = np.asarray(self.regions) == "core"
+        assigned = np.zeros(len(self.triangles), dtype=bool)
+        centroids = self.points[self.triangles].mean(axis=1)
+        domains = {}
+        for name, points in zip(names, corners):
+            r_min, r_max, z_min, z_max = _bounds(points)
+            selected = (
+                core
+                & (centroids[:, 0] >= r_min) & (centroids[:, 0] <= r_max)
+                & (centroids[:, 1] >= z_min) & (centroids[:, 1] <= z_max)
+            )
+            if np.any(assigned & selected):
+                raise ValueError("magnetic shunt element selections must not overlap")
+            domains[f"shunt:{name}"] = np.flatnonzero(selected)
+            assigned |= selected
+        return {"main_core": np.flatnonzero(core & ~assigned), **domains}
+
     def region_areas(self) -> dict[str, float]:
         """Return meridian-plane area represented by each physical region."""
         areas = {name: 0.0 for name in ("core", "air", "winding")}

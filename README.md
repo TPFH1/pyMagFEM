@@ -130,6 +130,16 @@ the shunt shares that boundary with the core. Stack order determines the
 shunt's vertical position, and its material defaults to the main core's
 material.
 
+All ferrite retains the solver material tag `core`. After solving,
+`result.core_losses()` integrates all ferrite as before;
+`result.core_losses(domain="main_core")` excludes shunts, and
+`result.core_losses(domain="shunt:magnetic_shunt_1")` selects the named shunt.
+Each returns `(magnetic_w, electrical_w, total_w)`. These selections only
+change loss integration, not the geometry, material, or field solution.
+`result.mesh.core_domains()` exposes the corresponding disjoint element indices.
+Losses from different operating points must be selected by domain before summing;
+in particular, a magnetizing-only solve does not capture loaded shunt leakage.
+
 ```python
 window_stack = model.WindowStack(
     scheme="axial_top_to_bottom",

@@ -256,6 +256,7 @@ class FEMModel:
             "p_outer": self.geometry.core.corners,
             "p_ww": self.geometry.winding_window.corners,
             "p_shunt_corners": [shunt.corners for shunt in self.geometry.shunts],
+            "shunt_names": [shunt.name for shunt in self.geometry.shunts],
             "p_air_gap_center": [g.center for g in gaps if g.center is not None],
             "widths_air_gap": [float((g.size or [0, 0])[0]) for g in gaps],
             "lengths_air_gap": [float((g.size or [0, 0])[1]) for g in gaps],

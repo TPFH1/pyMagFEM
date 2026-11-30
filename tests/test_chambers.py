@@ -485,6 +485,12 @@ def test_window_stack_magnetic_shunt_is_meshed_as_core_material():
 
     assert inside_shunt.any()
     assert np.all(mesh.regions[inside_shunt] == "core")
+    domains = mesh.core_domains()
+    np.testing.assert_array_equal(domains["shunt:shunt"], np.flatnonzero(inside_shunt))
+    np.testing.assert_array_equal(
+        np.sort(np.concatenate(list(domains.values()))),
+        np.flatnonzero(mesh.regions == "core"),
+    )
 
     edges = np.unique(np.sort(np.concatenate((
         mesh.triangles[:, [0, 1]],

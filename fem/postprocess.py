@@ -59,6 +59,7 @@ def core_losses(
     nonlinear_material: NonlinearCoreMaterial | None = None,
     core_permeability: complex | None = None,
     core_conductivity: complex | None = None,
+    domain: str = "all",
 ) -> tuple[float, float, float]:
     """Integrate magnetic, electrical, and total core losses in watts.
 
@@ -72,6 +73,8 @@ def core_losses(
     evaluated at local ``|B|`` from nodal ``a_phi`` in Wb/m. That field is also
     required for nonzero AC core conduction/dielectric loss. Only core elements
     are integrated, using the shared density evaluator and ``2*pi*r`` volumes.
+    ``domain="all"`` includes every ferrite element (the default);
+    ``"main_core"`` excludes shunts, and ``"shunt:<name>"`` selects one shunt.
     """
     from .physics import complex_relative_permeability
 
@@ -86,9 +89,16 @@ def core_losses(
             conductivity, relative_permittivity, permittivity_loss_angle_deg, frequency,
         ),
     )
-    volumes = element_volumes(mesh)
-    magnetic_total = np.dot(volumes, densities.magnetic)
-    electric_total = np.dot(volumes, densities.electrical)
+    if domain == "all":
+        elements = np.flatnonzero(np.asarray(mesh.regions) == "core")
+    else:
+        domains = mesh.core_domains()
+        if domain not in domains:
+            raise ValueError(f"unknown core loss domain {domain!r}; expected 'all' or {list(domains)}")
+        elements = domains[domain]
+    volumes = element_volumes(mesh)[elements]
+    magnetic_total = np.dot(volumes, densities.magnetic[elements])
+    electric_total = np.dot(volumes, densities.electrical[elements])
     return float(magnetic_total), float(electric_total), float(magnetic_total + electric_total)
 
 

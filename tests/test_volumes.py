@@ -75,6 +75,11 @@ def test_model_json_defaults_shunt_material_to_core_material():
     restored = normalize(data)
 
     assert restored.geometry.shunts[0].material == "ferrite"
+    round_trip = normalize(asdict(restored))
+    assert round_trip.legacy_geometry()["shunt_names"] == ["shunt"]
+    assert round_trip.legacy_geometry()["p_shunt_corners"] == [
+        data["geometry"]["shunts"][0]["corners"],
+    ]
 
 
 def test_copper_volume_uses_turn_radius_and_litz_strand_area():

@@ -9,9 +9,14 @@ from .frequency_solver import (
                           solve_frequency_domain,
 )
 from .litz import LitzLoss, LitzProperties, litz_loss, meeker_litz_properties
+from .losses import LossDensities, loss_densities
 from .materials import (
+                          COPPER_CONDUCTIVITY_AT_20C_S_PER_M,
+                          COPPER_REFERENCE_TEMPERATURE_C,
+                          COPPER_TEMPERATURE_COEFFICIENT_PER_C,
                           MU0,
                           absolute_to_relative_permeability,
+                          copper_conductivity_at_temperature_s_per_m,
                           relative_to_absolute_permeability,
 )
 from .nonlinear import NonlinearCoreMaterial, material_from_materialdatabase
@@ -27,10 +32,16 @@ from .physics import (
                           magnetic_loss_density,
                           total_litz_loss_density,
 )
-from .plot import PhysicalField, plot_mesh, plot_physical_field
+from .plot import (
+    PhysicalField,
+    plot_mesh,
+    plot_nonlinear_core_material,
+    plot_physical_field,
+    plot_winding_scheme,
+)
 from .postprocess import (
-                          WindingLosses,
                           TransformerEquivalent,
+                          WindingLosses,
                           analytical_dc_winding_resistances,
                           core_loss,
                           core_losses,
@@ -40,14 +51,14 @@ from .postprocess import (
                           magnetic_field_intensity,
                           magnetic_flux_density,
                           magnetic_flux_density_nodal,
-                          winding_copper_losses,
+                          transformer_equivalent,
                           winding_complex_powers,
+                          winding_copper_losses,
                           winding_flux_linkage,
                           winding_flux_linkages,
                           winding_litz_losses,
                           winding_terminal_voltages,
                           winding_voltages,
-                          transformer_equivalent,
 )
 from .preprocess import AxisymmetricMesh, build_mesh, load_geometry, mesh_from_json
 from .report import SimulationResultReport, build_result_report
@@ -62,21 +73,23 @@ from .solver import (
 from .voltage_solver import solve_voltage_excitation
 
 __all__ = [
+                          "COPPER_CONDUCTIVITY_AT_20C_S_PER_M",
+                          "COPPER_REFERENCE_TEMPERATURE_C",
+                          "COPPER_TEMPERATURE_COEFFICIENT_PER_C",
                           "MU0",
                           "AxisymmetricMesh",
                           "FrequencyDomainResult",
                           "FrequencyDomainSimulation",
                           "LitzLoss",
                           "LitzProperties",
+                          "LossDensities",
                           "NonlinearCoreMaterial",
                           "PhysicalField",
                           "SimulationResultReport",
-                          "WindingLosses",
                           "TransformerEquivalent",
-                          "analytical_dc_winding_resistances",
-                          "transformer_equivalent",
-                          "solve_operating_point",
+                          "WindingLosses",
                           "absolute_to_relative_permeability",
+                          "analytical_dc_winding_resistances",
                           "average_abs_current_density",
                           "build_mesh",
                           "build_result_report",
@@ -85,6 +98,7 @@ __all__ = [
                           "complex_relative_permeability",
                           "conductor_area",
                           "conductor_current",
+                          "copper_conductivity_at_temperature_s_per_m",
                           "copper_loss",
                           "core_loss",
                           "core_loss_density",
@@ -99,6 +113,7 @@ __all__ = [
                           "litz_loss",
                           "litz_transport_loss_density",
                           "load_geometry",
+                          "loss_densities",
                           "magnetic_energy",
                           "magnetic_field_intensity",
                           "magnetic_flux_density",
@@ -108,20 +123,24 @@ __all__ = [
                           "meeker_litz_properties",
                           "mesh_from_json",
                           "plot_mesh",
+                          "plot_nonlinear_core_material",
                           "plot_physical_field",
+                          "plot_winding_scheme",
                           "relative_to_absolute_permeability",
                           "solve_axisymmetric",
                           "solve_combined",
                           "solve_frequency_domain",
                           "solve_json",
                           "solve_nonlinear_frequency_domain",
+                          "solve_operating_point",
                           "solve_voltage_excitation",
                           "total_litz_loss_density",
-                          "winding_copper_losses",
+                          "transformer_equivalent",
                           "winding_complex_powers",
+                          "winding_copper_losses",
                           "winding_flux_linkage",
                           "winding_flux_linkages",
-                          "winding_terminal_voltages",
                           "winding_litz_losses",
+                          "winding_terminal_voltages",
                           "winding_voltages",
 ]

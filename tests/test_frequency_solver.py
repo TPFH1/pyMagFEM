@@ -1,8 +1,10 @@
 import numpy as np
+import pytest
 
 from fem import (
     MU0,
     AxisymmetricMesh,
+    NonlinearCoreMaterial,
     absolute_to_relative_permeability,
     average_abs_current_density,
     build_mesh,
@@ -18,13 +20,15 @@ from fem import (
     magnetic_flux_density,
     magnetic_flux_density_nodal,
     magnetic_loss_density,
+    material_from_materialdatabase,
     meeker_litz_properties,
+    plot_nonlinear_core_material,
     solve_axisymmetric,
     solve_combined,
     solve_frequency_domain,
     total_litz_loss_density,
-    winding_flux_linkages,
     winding_complex_powers,
+    winding_flux_linkages,
     winding_litz_losses,
     winding_terminal_voltages,
     winding_voltages,
@@ -56,6 +60,49 @@ def _mesh():
     )
 
 
+def test_materialdatabase_saturation_matches_magnitude_slope_and_keeps_loss_angle():
+    class PermeabilityFit:
+        def fit_real_and_imaginary_part_at_f_and_T(self, frequency, temperature, b_grid):
+            return np.array([50.0, 2000.0, 250.0, 150.0, 500.0]), np.array([1., 8., 4., 8., 20.])
+
+    material = material_from_materialdatabase(
+        PermeabilityFit(), None, frequency=100e3, temperature=90.0,
+        b_min=0.125, b_max=2.0, b_points=5,
+    )
+    # The low-field value is below 10% of the future peak, but is not saturated.
+    # After the peak, the fit crosses 200 at 0.75 T and later rebounds.
+    cutoff_b = 0.75
+    cutoff_mu = 200.0 - 6.0j
+    np.testing.assert_allclose(
+        material.relative_permeability_at(np.array([0.125, 0.625, cutoff_b])),
+        np.array([50.0 - 1.0j, 225.0 - 5.0j, cutoff_mu]),
+    )
+    step_t = 1e-5
+    magnitudes = np.abs(material.relative_permeability_at(
+        np.array([cutoff_b - step_t, cutoff_b, cutoff_b + step_t]),
+    ))
+    slopes = np.diff(magnitudes) / step_t
+    assert slopes[0] < 0.0
+    np.testing.assert_allclose(slopes[1], slopes[0], rtol=1e-4)
+
+    # The tail ignores the rebound, decays towards unit magnitude and keeps its phase.
+    tail = material.relative_permeability_at(np.array([cutoff_b, 0.875, 2.0, 1000.0]))
+    assert np.all(np.diff(np.abs(tail)) < 0.0)
+    np.testing.assert_allclose(tail / np.abs(tail), cutoff_mu / abs(cutoff_mu))
+    np.testing.assert_allclose(tail[-1], cutoff_mu / abs(cutoff_mu))
+    assert tail[-1].real < 1.0
+
+    # At 12.5% of the same peak, the tail starts earlier at the 0.5 T sample.
+    material = material_from_materialdatabase(
+        PermeabilityFit(), None, frequency=100e3, temperature=90.0,
+        b_min=0.125, b_max=2.0, b_points=5, relative_peak_mu_real=0.125,
+    )
+    below, cutoff, above = material.relative_permeability_at(np.array([0.25, 0.5, 0.625]))
+    np.testing.assert_allclose([below, cutoff], [2000.0 - 8.0j, 250.0 - 4.0j])
+    assert abs(above) < abs(cutoff)
+    np.testing.assert_allclose(above / abs(above), cutoff / abs(cutoff))
+
+
 def test_operating_point_uses_nonlinear_material_for_core_loss_only_when_requested(
     monkeypatch,
 ):
@@ -85,9 +132,11 @@ def test_operating_point_uses_nonlinear_material_for_core_loss_only_when_request
         frequency_hz=250e3,
         currents={"primary": 2.0 + 0.0j},
         nonlinear_materials={"core": nonlinear_core},
+        nonlinear_tolerance=0.0075,
     )
 
     assert solve_options["nonlinear_materials"] == {"core": nonlinear_core}
+    assert solve_options["nonlinear_tolerance"] == 0.0075
     assert result.nonlinear_material is nonlinear_core
     assert result.nonlinear_materials == {"core": nonlinear_core}
 
@@ -101,12 +150,110 @@ def test_operating_point_uses_nonlinear_material_for_core_loss_only_when_request
     result.core_losses()
     assert loss_options["nonlinear_material"] is nonlinear_core
 
+    nonlinear_solver_options = {}
+
+    def fake_nonlinear_solve(mesh, frequency, currents, **kwargs):
+        nonlinear_solver_options.update(kwargs)
+        return np.zeros(len(mesh.points), dtype=complex), {}, {}
+
+    monkeypatch.setattr(
+        "fem.nonlinear_solver.solve_nonlinear_frequency_domain",
+        fake_nonlinear_solve,
+    )
+    solve_frequency_domain(
+        _mesh(),
+        250e3,
+        {"conductor_0": 1.0},
+        nonlinear_materials={"core": nonlinear_core},
+        nonlinear_tolerance=0.0075,
+    )
+    assert nonlinear_solver_options["tolerance"] == 0.0075
+
+    nonlinear_solver_options.clear()
+    solve_frequency_domain(
+        _mesh(),
+        250e3,
+        {"conductor_0": 1.0},
+        nonlinear_materials={"core": nonlinear_core},
+    )
+    assert "tolerance" not in nonlinear_solver_options
+
+    import pytest
+
+    with pytest.raises(ValueError, match="finite and positive"):
+        solve_operating_point(
+            component,
+            mesh=mesh,
+            frequency_hz=250e3,
+            currents={"primary": 2.0 + 0.0j},
+            nonlinear_materials={"core": nonlinear_core},
+            nonlinear_tolerance=0.0,
+        )
+
+
+def test_voltage_simulation_converges_and_forwards_nonlinear_materials(monkeypatch):
+    from types import SimpleNamespace
+
+    from fem import FrequencyDomainSimulation, NonlinearCoreMaterial
+
+    component = FEMModel(
+        circuits=[Circuit("primary")],
+        windings=[Winding("primary", circuit="primary")],
+    )
+    simulation = FrequencyDomainSimulation(component, mesh=_mesh())
+    nonlinear_core = NonlinearCoreMaterial(
+        relative_permeability=lambda values: np.ones_like(values, dtype=complex),
+        conductivity=0.0 + 0.0j,
+        temperature=25.0,
+        frequency=1e3,
+    )
+    trial_currents = []
+    forwarded_materials = []
+
+    def fake_solve(trial_simulation, *, nonlinear_materials=None):
+        trial_current = trial_simulation.model.excitation.circuits["primary"]
+        trial_currents.append(trial_current)
+        forwarded_materials.append(nonlinear_materials)
+        return SimpleNamespace(
+            winding_terminal_voltages=lambda: {"primary": 2.0 * trial_current}
+        )
+
+    monkeypatch.setattr(FrequencyDomainSimulation, "solve", fake_solve)
+    result = simulation.solve_voltage(
+        10.0,
+        winding="primary",
+        nonlinear_materials={"core": nonlinear_core},
+        relaxation=1.0,
+    )
+
+    assert result.winding_terminal_voltages()["primary"] == 10.0
+    assert trial_currents == [1.0 + 0.0j, 5.0 + 0.0j]
+    assert all(materials == {"core": nonlinear_core} for materials in forwarded_materials)
+
+
+def test_voltage_simulation_rejects_zero_or_unknown_winding():
+    import pytest
+
+    from fem import FrequencyDomainSimulation
+
+    component = FEMModel(
+        circuits=[Circuit("primary")],
+        windings=[Winding("primary", circuit="primary")],
+    )
+    simulation = FrequencyDomainSimulation(component, mesh=_mesh())
+
+    with pytest.raises(ValueError, match="non-zero"):
+        simulation.solve_voltage(0.0, winding="primary")
+    with pytest.raises(ValueError, match="unknown winding"):
+        simulation.solve_voltage(1.0, winding="secondary")
+
 
 def test_transformer_report_separates_losses_and_skips_zero_current_inductance(monkeypatch):
     from fem.simulation import FrequencyDomainResult
 
     mesh = _mesh()
-    mesh.conductor_regions["conductor_1"] = np.arange(4)
+    mesh.conductor_regions["conductor_0"] = np.array([0, 2])
+    mesh.conductor_regions["conductor_1"] = np.array([1, 3])
     component = FEMModel(
         windings=[
             Winding("primary", turns=[TurnPlacement(center=[1.5, 0.5])]),
@@ -130,6 +277,38 @@ def test_transformer_report_separates_losses_and_skips_zero_current_inductance(m
     assert set(losses) == {"primary", "secondary"}
     assert len(losses["primary"].per_turn) == len(losses["secondary"].per_turn) == 1
     assert np.isclose(losses["secondary"].total, 4.0 * losses["primary"].total)
+
+
+def test_result_report_forwards_complex_terminal_current(monkeypatch):
+    from fem.simulation import FrequencyDomainResult
+
+    component = FEMModel(
+        circuits=[Circuit("primary")],
+        windings=[
+            Winding(
+                "primary",
+                turns=[TurnPlacement(center=[1.5, 0.5])],
+                circuit="primary",
+            )
+        ],
+    )
+    component.excitation.circuits = {"primary": 1.0 + 2.0j}
+    result = FrequencyDomainResult.from_solution(
+        component,
+        _mesh(),
+        np.zeros(5),
+        {"conductor_0": np.ones(4, dtype=complex)},
+    )
+    monkeypatch.setattr(result, "winding_flux_linkages", lambda: {"primary": 3.0 + 4.0j})
+    monkeypatch.setattr(result, "winding_voltages", dict)
+    monkeypatch.setattr(result, "winding_losses", lambda: {"primary": object()})
+    monkeypatch.setattr(result, "core_losses", lambda: (0.0, 0.0, 0.0))
+    monkeypatch.setattr(result, "magnetic_flux_density", lambda: np.zeros((4, 2)))
+    monkeypatch.setattr("fem.report.build_result_report", lambda *args, **kwargs: kwargs)
+
+    report = result.report()
+
+    assert report["currents_a"] == {"primary": 1.0 + 2.0j}
 
 
 def test_loss_summary_does_not_double_count_transport_and_proximity(monkeypatch):
@@ -188,6 +367,7 @@ def test_analytical_dc_winding_resistances_sums_bundle_turns_and_parallel_paths(
 
 def test_analytical_dc_winding_resistances_requires_litz_data():
     import pytest
+
     from fem import analytical_dc_winding_resistances
 
     component = FEMModel(
@@ -242,14 +422,33 @@ def test_conductor_interior_growth_rejects_invalid_factors():
 
 
 def test_conductor_interior_mesh_growth_is_limited_without_refining_core():
-    from model import InsulationSpec, RadialWindingSpec, build_concentric_model
+    from model import (
+        ChamberWindingAssignment,
+        InsulationSpec,
+        RoundConductor,
+        WindingDefinition,
+        build_chambered_model,
+        core_for_window,
+        initial_chamber,
+    )
 
     conductor_radius = 0.002
     boundary_size = 0.00025
-    component = build_concentric_model(
+    core = core_for_window(
         core_area=100e-6,
-        windings=(RadialWindingSpec("primary", RoundConductor("copper", radius=conductor_radius), 1),),
-        insulation=InsulationSpec(0.001, 0.001, 0.001, 0.001),
+        window_outer_radius=0.012,
+        window_half_height=0.008,
+    )
+    insulation = InsulationSpec(0.001, 0.001, 0.001, 0.001)
+    chamber = initial_chamber(core, insulation)
+    component = build_chambered_model(
+        core=core,
+        windings=(WindingDefinition(
+            "primary", RoundConductor("copper", radius=conductor_radius), 1,
+        ),),
+        root_chamber=chamber,
+        assignments=(ChamberWindingAssignment(chamber, "primary", conductor_count=1),),
+        insulation=insulation,
     )
     mesh = build_mesh(component, max_size=0.003, conductor_geometry_size=boundary_size,
                       physics_adaptive=False, conductor_max_growth=1.5)
@@ -326,6 +525,133 @@ def test_result_plot_exposes_and_forwards_color_scale():
     result.current_densities["conductor_0"][:] = 0.0
     with pytest.raises(ValueError, match="positive value"):
         result.plot_physical_field(PhysicalField.J, color_scale="log")
+
+
+def test_result_plot_uses_local_nonlinear_permeability_components():
+    from matplotlib.figure import Figure
+
+    from fem import FrequencyDomainResult, NonlinearCoreMaterial, PhysicalField
+
+    mesh = _mesh()
+    mesh.regions = np.array(["core", "core", "air", "winding"])
+    mesh.materials = {"core": Material("core", relative_permeability=3300.0)}
+    component = FEMModel(materials=list(mesh.materials.values()))
+    a_phi = np.array([0.0, 0.1, 0.3, 0.15, 0.12], dtype=complex)
+    local_b = np.linalg.norm(magnetic_flux_density(mesh, a_phi), axis=1)
+    core_elements = np.array([0, 1])
+    interpolation_inputs = []
+
+    def permeability(b):
+        interpolation_inputs.append(b.copy())
+        return 2000.0 / (1.0 + b) - 1j * (100.0 + 200.0 * b)
+
+    nonlinear = NonlinearCoreMaterial(permeability, 0j, 90.0, 50e3)
+    expected = permeability(local_b[core_elements])
+    for materials in (
+        {"nonlinear_material": nonlinear},
+        {"nonlinear_materials": {"core": nonlinear}},
+    ):
+        result = FrequencyDomainResult.from_solution(
+            component, mesh, a_phi, {}, **materials,
+        )
+        for field, expected_values in (
+            (PhysicalField.MU_REAL, expected.real),
+            (PhysicalField.MU_IMAG, expected.imag),
+            (PhysicalField.MU, np.abs(expected)),
+        ):
+            axis = Figure().subplots()
+            result.plot_physical_field(field, ax=axis)
+            values = axis.collections[0].get_array()
+            np.testing.assert_array_equal(np.ma.getmaskarray(values), [False, False, True, True])
+            np.testing.assert_allclose(values[core_elements], expected_values)
+            if field is not PhysicalField.MU:
+                np.testing.assert_allclose(interpolation_inputs[-1], local_b[core_elements])
+
+
+def test_plot_nonlinear_core_material_shows_permeability_and_magnetic_loss():
+    import matplotlib.pyplot as plt
+
+    material = NonlinearCoreMaterial(lambda b: 2.0 + b - 1j, 0j, 90.0, 1000.0)
+    fig = plot_nonlinear_core_material(material, b_max_t=1.0)
+    try:
+        mu_ax, loss_ax = fig.axes
+        b = mu_ax.lines[0].get_xdata()
+        assert b[0] == 0.0 and b[-1] == 1.0
+        np.testing.assert_allclose(mu_ax.lines[0].get_ydata(), 2.0 + b)
+        np.testing.assert_allclose(mu_ax.lines[1].get_ydata(), 1.0)
+        np.testing.assert_allclose(mu_ax.lines[2].get_ydata(), np.hypot(2.0 + b, 1.0))
+        np.testing.assert_allclose(
+            loss_ax.lines[0].get_ydata(),
+            np.pi * material.frequency * b**2 / (MU0 * ((2.0 + b)**2 + 1.0)),
+        )
+    finally:
+        plt.close(fig)
+
+
+def test_plot_permeability_components_use_b_for_model_overrides():
+    from types import SimpleNamespace
+
+    from matplotlib.figure import Figure
+
+    from fem import PhysicalField, plot_physical_field
+
+    mesh = _mesh()
+    mesh.regions = np.array(["core", "core", "air", "winding"])
+    a_phi = np.array([0.0, 0.1, 0.3, 0.15, 0.12], dtype=complex)
+    local_b = np.linalg.norm(magnetic_flux_density(mesh, a_phi), axis=1)[:2]
+    inputs = []
+
+    def permeability(b):
+        inputs.append(b.copy())
+        return 1000.0 + b - 1j * (10.0 + b)
+
+    mesh.materials = {"core": SimpleNamespace(relative_permeability_model=permeability)}
+    for options, expected in (
+        ({}, 1000.0 + local_b - 1j * (10.0 + local_b)),
+        ({"relative_permeability_model": lambda b: 2 * permeability(b)},
+         2 * (1000.0 + local_b - 1j * (10.0 + local_b))),
+    ):
+        for field, component in (
+            (PhysicalField.MU_REAL, expected.real),
+            (PhysicalField.MU_IMAG, expected.imag),
+        ):
+            axis = Figure().subplots()
+            plot_physical_field(
+                mesh, field, a_phi=a_phi, magnetic_field=np.ones((4, 2)) * 1e6,
+                ax=axis, **options,
+            )
+            values = axis.collections[0].get_array()
+            np.testing.assert_allclose(inputs[-1], local_b)
+            np.testing.assert_allclose(values[:2], component)
+            np.testing.assert_array_equal(np.ma.getmaskarray(values), [False, False, True, True])
+
+
+def test_plot_linear_permeability_components_include_loss_angle():
+    import pytest
+    from matplotlib.figure import Figure
+
+    from fem import PhysicalField, plot_physical_field
+
+    mesh = _mesh()
+    mesh.regions = np.array(["core", "core", "air", "winding"])
+    for angle in (0.0, 30.0):
+        mesh.materials = {"core": Material(
+            "core", relative_permeability=3300.0, permeability_loss_angle_deg=angle,
+        )}
+        expected = 3300.0 * np.exp(-1j * np.deg2rad(angle))
+        for field, component in (
+            (PhysicalField.MU_REAL, expected.real),
+            (PhysicalField.MU_IMAG, expected.imag),
+        ):
+            axis = Figure().subplots()
+            plot_physical_field(mesh, field, ax=axis)
+            values = axis.collections[0].get_array()
+            np.testing.assert_allclose(values[:2], component, atol=1e-12)
+            np.testing.assert_array_equal(np.ma.getmaskarray(values), [False, False, True, True])
+        with pytest.raises(ValueError, match="positive value"):
+            plot_physical_field(
+                mesh, PhysicalField.MU_IMAG, ax=Figure().subplots(), color_scale="log",
+            )
 
 
 def test_result_plot_uses_per_conductor_litz_properties_for_loss_density():
@@ -452,6 +778,27 @@ def test_result_report_is_json_safe_and_supports_named_losses():
     assert data["voltages"]["turns"]["conductor_0"]["phase_deg"] == np.degrees(np.arctan2(2.0, 1.0))
 
 
+def test_result_report_preserves_complex_terminal_current(capsys):
+    report = build_result_report(
+        FEMModel(),
+        _mesh(),
+        frequency_hz=900_000.0,
+        currents_a={"primary": 1.0 + 2.0j},
+        current_densities={"conductor_0": np.full(4, 1.0 + 2.0j)},
+        flux_density=np.ones((4, 2)),
+    )
+
+    current = report.to_dict()["simulation"]["currents_a"]["primary"]
+    assert current == {
+        "real": 1.0,
+        "imaginary": 2.0,
+        "magnitude": np.sqrt(5.0),
+        "phase_deg": np.degrees(np.arctan2(2.0, 1.0)),
+    }
+    report.print()
+    assert "Current primary: 1.000 + j2.000 A" in capsys.readouterr().out
+
+
 def test_complex_field_and_loss_are_finite():
     mesh = _mesh()
     a_phi, densities = solve_frequency_domain(mesh, frequency=1.0e4, currents=2.0j)
@@ -512,16 +859,32 @@ def test_winding_litz_losses_returns_per_turn_and_total():
 
 def test_parallel_litz_report_uses_litz_losses():
     from fem import FrequencyDomainSimulation
-    from model import Constructor, CoreSpec, InsulationSpec
+    from model import (
+        ChamberWindingAssignment,
+        CoreSpec,
+        InsulationSpec,
+        RoundConductor,
+        WindingDefinition,
+        build_chambered_model,
+        initial_chamber,
+    )
 
     core = CoreSpec("core", "core", 0.025, 0.025, 0.012, 0.020, 0.020)
-    winding = Constructor.place_winding(
-        core=core, insulation=InsulationSpec(w2w=0.0005), name="secondary",
-        conductor=RoundConductor("litz", radius=0.00165, construction="litz",
-                                 strands=600, strand_diameter=0.0001),
-        circuit="secondary", turns=1, radial_columns=1, parallel_paths=4,
+    insulation = InsulationSpec(w2w=0.0005)
+    chamber = initial_chamber(core, insulation)
+    conductor = RoundConductor(
+        "litz", radius=0.00165, construction="litz",
+        strands=600, strand_diameter=0.0001,
     )
-    component = Constructor(core, (winding,)).build()
+    component = build_chambered_model(
+        core=core,
+        windings=(WindingDefinition("secondary", conductor, 1),),
+        root_chamber=chamber,
+        assignments=(ChamberWindingAssignment(
+            chamber, "secondary", conductor_count=4, parallel_paths=4,
+        ),),
+        insulation=insulation,
+    )
     component.excitation.frequency = 200e3
     component.excitation.circuits = {"secondary": 4.0}
     simulation = FrequencyDomainSimulation(component)
@@ -682,6 +1045,38 @@ def test_winding_terminal_voltage_and_complex_power_for_parallel_paths(monkeypat
     }
 
 
+@pytest.mark.parametrize(
+    "currents",
+    [
+        {"primary": 2.0, "secondary": 0.0},
+        {"secondary": 0.0, "primary": 2.0},
+        {"primary": 0.0, "secondary": 2.0},
+        {"secondary": 2.0, "primary": 0.0},
+    ],
+)
+def test_terminal_voltages_allow_an_open_winding_in_either_circuit_order(currents):
+    from fem import FrequencyDomainResult
+
+    mesh = _mesh()
+    mesh.geometry["conductor_windings"] = ["secondary"]
+    component = FEMModel(windings=[
+        Winding("primary", circuit="primary"),
+        Winding("secondary", circuit="secondary"),
+    ])
+    component.excitation.circuits = currents
+    result = FrequencyDomainResult.from_solution(
+        component, mesh, np.zeros(5, dtype=complex),
+        {"conductor_0": np.ones(4, dtype=complex)},
+    )
+
+    voltage = result.winding_terminal_voltages()["secondary"]
+    assert np.isfinite(voltage)
+    assert voltage != 0
+    assert result.winding_complex_powers()["secondary"] == pytest.approx(
+        0.5 * voltage * currents["secondary"]
+    )
+
+
 def test_litz_conductor_derives_fill_factor_from_strands():
     conductor = RoundConductor(
         "litz",
@@ -708,16 +1103,32 @@ def test_parallel_current_targets_and_flux_linkages():
 
 def test_parallel_litz_simulation_splits_terminal_current():
     from fem import FrequencyDomainSimulation
-    from model import Constructor, CoreSpec, InsulationSpec
+    from model import (
+        ChamberWindingAssignment,
+        CoreSpec,
+        InsulationSpec,
+        RoundConductor,
+        WindingDefinition,
+        build_chambered_model,
+        initial_chamber,
+    )
 
     core = CoreSpec("core", "core", 0.025, 0.025, 0.012, 0.020, 0.020)
-    winding = Constructor.place_winding(
-        core=core, insulation=InsulationSpec(w2w=0.0005), name="secondary",
-        conductor=RoundConductor("litz", radius=0.00165, construction="litz",
-                                 strands=600, strand_diameter=0.0001),
-        circuit="secondary", turns=1, radial_columns=1, parallel_paths=4,
+    insulation = InsulationSpec(w2w=0.0005)
+    chamber = initial_chamber(core, insulation)
+    conductor = RoundConductor(
+        "litz", radius=0.00165, construction="litz",
+        strands=600, strand_diameter=0.0001,
     )
-    component = Constructor(core, (winding,)).build()
+    component = build_chambered_model(
+        core=core,
+        windings=(WindingDefinition("secondary", conductor, 1),),
+        root_chamber=chamber,
+        assignments=(ChamberWindingAssignment(
+            chamber, "secondary", conductor_count=4, parallel_paths=4,
+        ),),
+        insulation=insulation,
+    )
     component.excitation.frequency = 200e3
     component.excitation.circuits = {"secondary": 4.0}
     simulation = FrequencyDomainSimulation(component)

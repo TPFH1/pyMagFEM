@@ -35,6 +35,40 @@ class AxisymmetricMesh:
     def elements(self) -> np.ndarray:
         return self.triangles
 
+    def core_domains(self) -> dict[str, np.ndarray]:
+        """Return disjoint ferrite element indices for main core and named shunts.
+
+        Shunt keys are ``shunt:<name>``. Material tags remain ``core`` for
+        every ferrite domain, including shunts touching the main core.
+        Older geometry mappings without names use ``shunt_1``, ``shunt_2``, etc.
+        """
+        corners = self.geometry.get("p_shunt_corners", [])
+        names = self.geometry.get(
+            "shunt_names", [f"shunt_{index + 1}" for index in range(len(corners))],
+        )
+        if (
+            len(names) != len(corners)
+            or any(not isinstance(name, str) or not name for name in names)
+            or len(set(names)) != len(names)
+        ):
+            raise ValueError("shunt_names must contain one unique non-empty name per shunt")
+        core = np.asarray(self.regions) == "core"
+        assigned = np.zeros(len(self.triangles), dtype=bool)
+        centroids = self.points[self.triangles].mean(axis=1)
+        domains = {}
+        for name, points in zip(names, corners):
+            r_min, r_max, z_min, z_max = _bounds(points)
+            selected = (
+                core
+                & (centroids[:, 0] >= r_min) & (centroids[:, 0] <= r_max)
+                & (centroids[:, 1] >= z_min) & (centroids[:, 1] <= z_max)
+            )
+            if np.any(assigned & selected):
+                raise ValueError("magnetic shunt element selections must not overlap")
+            domains[f"shunt:{name}"] = np.flatnonzero(selected)
+            assigned |= selected
+        return {"main_core": np.flatnonzero(core & ~assigned), **domains}
+
     def region_areas(self) -> dict[str, float]:
         """Return meridian-plane area represented by each physical region."""
         areas = {name: 0.0 for name in ("core", "air", "winding")}
@@ -104,6 +138,12 @@ def _classify(points: np.ndarray, triangles: np.ndarray, g: dict[str, Any]) -> n
         radial_max = window[0] if float(width) <= 0.0 else float(center[0]) + float(width) / 2.0
         regions[(np.abs(cent[:, 1] - float(center[1])) <= float(length) / 2) &
                 (cent[:, 0] >= radial_min) & (cent[:, 0] <= radial_max)] = "air"
+    for corners in g.get("p_shunt_corners", []):
+        shunt = _bounds(corners)
+        regions[
+            (cent[:, 0] >= shunt[0]) & (cent[:, 0] <= shunt[1])
+            & (cent[:, 1] >= shunt[2]) & (cent[:, 1] <= shunt[3])
+        ] = "core"
     shapes, widths, heights, radii = _conductor_dimensions(g)
     for center, shape, width, height, radius in zip(
         g["p_cond_center_1"], shapes, widths, heights, radii
@@ -182,6 +222,16 @@ def _build_pygmsh(
                 g["p_air_gap_center"], widths, g["lengths_air_gap"]
             )
         ]
+        shunt_surfaces = []
+        for corners in g.get("p_shunt_corners", []):
+            shunt = _bounds(corners)
+            shunt_surfaces.append(
+                geom.add_rectangle(
+                    [shunt[0], shunt[2], 0.0],
+                    shunt[1] - shunt[0],
+                    shunt[3] - shunt[2],
+                )
+            )
         shapes, widths, heights, radii = _conductor_dimensions(g)
         windings = []
         for c, shape, width, height, radius in zip(
@@ -199,7 +249,10 @@ def _build_pygmsh(
                 windings.append(geom.add_disk([float(c[0]), float(c[1]), 0.0], float(radius)))
         # Fragment the complete set in one operation.  This removes each
         # source surface and leaves one non-overlapping OCC surface per region.
-        geom.boolean_fragments(outer_surface, [window_surface, *gap_surfaces, *windings])
+        geom.boolean_fragments(
+            outer_surface,
+            [window_surface, *gap_surfaces, *shunt_surfaces, *windings],
+        )
         if conductor_size is not None and conductor_size <= 0:
             raise ValueError("conductor_size must be positive")
         if conductor_geometry_size is not None and conductor_geometry_size <= 0:
@@ -283,30 +336,20 @@ def _build_pygmsh(
                 fields.append(threshold)
 
             if physics_adaptive:
+                def add_corner_refinement(r: float, z: float) -> None:
+                    corner_field = gmsh.model.mesh.field.add("Ball")
+                    gmsh.model.mesh.field.setNumber(corner_field, "XCenter", r)
+                    gmsh.model.mesh.field.setNumber(corner_field, "YCenter", z)
+                    gmsh.model.mesh.field.setNumber(corner_field, "ZCenter", 0.0)
+                    gmsh.model.mesh.field.setNumber(corner_field, "Radius", h)
+                    gmsh.model.mesh.field.setNumber(corner_field, "VIn", 0.25 * h)
+                    gmsh.model.mesh.field.setNumber(corner_field, "VOut", h)
+                    fields.append(corner_field)
+
                 # The winding-window corners are the core's inner corners in
                 # this geometry and are the main flux-accumulation locations.
                 for corner in g["p_ww"]:
-                    corner_field = gmsh.model.mesh.field.add("Ball")
-                    radius = 1.0 * h
-                    gmsh.model.mesh.field.setNumber(
-                        corner_field, "XCenter", float(corner[0])
-                    )
-                    gmsh.model.mesh.field.setNumber(
-                        corner_field, "YCenter", float(corner[1])
-                    )
-                    gmsh.model.mesh.field.setNumber(
-                        corner_field, "ZCenter", 0.0
-                    )
-                    gmsh.model.mesh.field.setNumber(
-                        corner_field, "Radius", radius
-                    )
-                    gmsh.model.mesh.field.setNumber(
-                        corner_field, "VIn", 0.25 * h
-                    )
-                    gmsh.model.mesh.field.setNumber(
-                        corner_field, "VOut", h
-                    )
-                    fields.append(corner_field)
+                    add_corner_refinement(float(corner[0]), float(corner[1]))
 
                 # Only the window-facing gap corners control the relevant
                 # fringing field. The axis-side corners at r=0 are not
@@ -329,27 +372,13 @@ def _build_pygmsh(
                         float(center[1]) - float(length) / 2.0,
                         float(center[1]) + float(length) / 2.0,
                     ):
-                        gap_field = gmsh.model.mesh.field.add("Ball")
-                        radius = 1.0 * h
-                        gmsh.model.mesh.field.setNumber(
-                            gap_field, "XCenter", gap_inner_radius
-                        )
-                        gmsh.model.mesh.field.setNumber(
-                            gap_field, "YCenter", z
-                        )
-                        gmsh.model.mesh.field.setNumber(
-                            gap_field, "ZCenter", 0.0
-                        )
-                        gmsh.model.mesh.field.setNumber(
-                            gap_field, "Radius", radius
-                        )
-                        gmsh.model.mesh.field.setNumber(
-                            gap_field, "VIn", 0.25 * h
-                        )
-                        gmsh.model.mesh.field.setNumber(
-                            gap_field, "VOut", h
-                        )
-                        fields.append(gap_field)
+                        add_corner_refinement(gap_inner_radius, z)
+
+                for corners in g.get("p_shunt_corners", []):
+                    r_min, r_max, z_min, z_max = _bounds(corners)
+                    for r in (r_min, r_max):
+                        for z in (z_min, z_max):
+                            add_corner_refinement(r, z)
 
             if conductor_size is not None or conductor_geometry_size is not None:
                 conductor_surfaces = []

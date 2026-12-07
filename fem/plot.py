@@ -3,25 +3,30 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from enum import Enum
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 from matplotlib.colors import LogNorm
+from matplotlib.ticker import MultipleLocator
+
+from model.schema import FEMModel
 
 from .litz import LitzProperties
+from .losses import loss_densities
+from .materials import relative_to_absolute_permeability
 from .physics import (
-    complex_conductivity,
     complex_relative_permeability,
-    core_electric_loss_density,
-    core_magnetic_loss_density,
     eddy_current_density,
     electric_field_from_a_phi,
-    electric_loss_density,
     magnetic_loss_density,
-    total_litz_loss_density,
 )
 from .postprocess import magnetic_field_intensity, magnetic_flux_density
 from .preprocess import AxisymmetricMesh
+
+if TYPE_CHECKING:
+    from matplotlib.figure import Figure
+
+    from .nonlinear import NonlinearCoreMaterial
 
 MU0 = 4e-7 * np.pi
 
@@ -39,6 +44,56 @@ class PhysicalField(str, Enum):
     LOSS_DENSITY = "loss_density"
     MAG_LOSS_DENSITY = "mag_loss_density"
     ELECTRIC_LOSS_DENSITY = "electric_loss_density"
+
+
+def plot_nonlinear_core_material(
+    material: NonlinearCoreMaterial,
+    *,
+    material_name: str | None = None,
+    b_max_t: float = 2.0,
+) -> Figure:
+    """Plot solver permeability and magnetic loss density versus peak flux density.
+
+    The figure samples the supplied material model from zero to ``b_max_t``
+    tesla at its configured frequency and temperature. It uses peak H = B/mu
+    and the same magnetic-loss density calculation as FEM post-processing.
+    Returns the figure without displaying or saving it.
+    """
+    if not np.isfinite(b_max_t) or b_max_t <= 0.0:
+        raise ValueError("b_max_t must be finite and positive")
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError as exc:
+        raise RuntimeError("plot_nonlinear_core_material requires matplotlib") from exc
+
+    b_t = np.linspace(0.0, b_max_t, 1001)
+    mu_r = material.relative_permeability_at(b_t)
+    mu_h_per_m = relative_to_absolute_permeability(mu_r)
+    # A single field direction suffices because the loss function uses the norm of H.
+    h_a_per_m = np.column_stack((b_t / mu_h_per_m, np.zeros_like(b_t)))
+    p_mag_w_per_m3 = magnetic_loss_density(h_a_per_m, mu_h_per_m, material.frequency)
+
+    fig, (mu_ax, loss_ax) = plt.subplots(2, 1, sharex=True, figsize=(4, 4), layout="constrained")
+    mu_ax.plot(b_t, mu_r.real, label=r"$\mathrm{Re}(\mu_r)$")
+    mu_ax.plot(b_t, -mu_r.imag, label=r"$-\mathrm{Im}(\mu_r)$")
+    mu_ax.plot(b_t, np.abs(mu_r), "--", label=r"$|\mu_r|$")
+    mu_ax.set_ylabel("Relative\npermeability")
+    mu_ax.legend()
+    loss_ax.semilogy(b_t, p_mag_w_per_m3)
+    loss_ax.set(
+        ylabel="Magnetic loss density\n" + r"$p_\mathrm{mag}$ [W/m$^3$]",
+        xlabel=r"Peak flux density $|B|$ [T]",
+        xlim=(0.0, b_max_t),
+    )
+    for ax in (mu_ax, loss_ax):
+        ax.axhline(0.0, color="0.5", linewidth=0.8)
+        ax.grid(alpha=0.25)
+    name = f"{material_name} at " if material_name else ""
+    fig.suptitle(
+        "Core Model in the Nonlinear Solver\n"
+        rf"{name}{material.frequency / 1e3:g} kHz, {material.temperature:g} $^\circ$C"
+    )
+    return fig
 
 
 def plot_mesh(
@@ -75,6 +130,152 @@ def plot_mesh(
     ax.set_xlabel(f"r [{unit}]")
     ax.set_ylabel(f"z [{unit}]")
     ax.set_title("FEM mesh")
+    return ax
+
+
+def plot_winding_scheme(
+    component: FEMModel,
+    *,
+    ax=None,
+    length_unit: str = "mm",
+    winding_labels: Mapping[str, str] | None = None,
+    label_fontsize: float = 8.0,
+    show_mm_grid: bool = False,
+):
+    """Plot component outlines and conductor labels, optionally with a 1 mm grid."""
+    try:
+        import matplotlib.pyplot as plt
+        from matplotlib.patches import Circle, Polygon, Rectangle
+    except ImportError as exc:
+        raise RuntimeError("plot_winding_scheme requires matplotlib") from exc
+    if component.geometry.core is None or component.geometry.winding_window is None:
+        raise ValueError("component geometry requires core and winding_window")
+    if label_fontsize <= 0.0:
+        raise ValueError("label_fontsize must be positive")
+    if ax is None:
+        _, ax = plt.subplots()
+    scale, unit = _length_scale(length_unit)
+
+    def add_region_outline(region, *, edgecolor, linestyle="-", clip_on=True):
+        corners = np.asarray(region.corners, dtype=float)
+        if corners.ndim != 2 or corners.shape[0] < 3 or corners.shape[1] < 2:
+            raise ValueError(f"region {region.name!r} requires at least three corners")
+        minimum = corners[:, :2].min(axis=0)
+        maximum = corners[:, :2].max(axis=0)
+        vertices = np.asarray([
+            [minimum[0], minimum[1]],
+            [maximum[0], minimum[1]],
+            [maximum[0], maximum[1]],
+            [minimum[0], maximum[1]],
+        ])
+        ax.add_patch(Polygon(
+            scale * vertices,
+            closed=True,
+            fill=False,
+            edgecolor=edgecolor,
+            linestyle=linestyle,
+            linewidth=1.0,
+            clip_on=clip_on,
+        ))
+
+    add_region_outline(component.geometry.core, edgecolor="#333333", clip_on=False)
+    add_region_outline(component.geometry.winding_window, edgecolor="#777777")
+    for shunt in component.geometry.shunts:
+        add_region_outline(shunt, edgecolor="#8c6d31", linestyle="--")
+    for gap in component.geometry.air_gaps:
+        if gap.center is not None and gap.size is not None:
+            center = np.asarray(gap.center, dtype=float)
+            size = np.asarray(gap.size, dtype=float)
+            ax.add_patch(Rectangle(
+                scale * (center - size / 2.0),
+                scale * size[0],
+                scale * size[1],
+                fill=False,
+                edgecolor="#bf4b4b",
+                linestyle="--",
+                linewidth=0.9,
+            ))
+        elif gap.corners:
+            add_region_outline(gap, edgecolor="#bf4b4b", linestyle="--")
+
+    conductors = {conductor.name: conductor for conductor in component.conductors}
+    colors = plt.get_cmap("tab10")
+    labels = winding_labels or {}
+    for winding_index, winding in enumerate(component.windings):
+        prefix = labels.get(winding.name, winding.name[:1].lower())
+        if not isinstance(prefix, str) or not prefix:
+            raise ValueError(f"winding label for {winding.name!r} must be a non-empty string")
+        color = colors(winding_index % 10)
+        fallback_turns_by_path = [0] * winding.parallel_paths
+        for placement_index, turn in enumerate(winding.turns):
+            conductor = conductors.get(turn.conductor or winding.conductor)
+            if conductor is None:
+                raise ValueError(f"missing conductor definition for winding {winding.name!r}")
+            center = np.asarray(turn.center, dtype=float)
+            center_plot = scale * center
+            if conductor.shape == "round":
+                if conductor.radius is None or conductor.radius <= 0.0:
+                    raise ValueError(f"round conductor {conductor.name!r} requires a positive radius")
+                patch = Circle(center_plot, scale * conductor.radius)
+            elif conductor.shape == "rectangular":
+                if (conductor.width is None or conductor.height is None
+                        or conductor.width <= 0.0 or conductor.height <= 0.0):
+                    raise ValueError(
+                        f"rectangular conductor {conductor.name!r} requires positive width and height"
+                    )
+                patch = Rectangle(
+                    center_plot - scale * np.asarray([conductor.width, conductor.height]) / 2.0,
+                    scale * conductor.width,
+                    scale * conductor.height,
+                )
+            else:
+                raise ValueError(f"unsupported conductor shape: {conductor.shape!r}")
+            patch.set_facecolor((color[0], color[1], color[2], 0.12))
+            patch.set_edgecolor(color)
+            patch.set_linewidth(0.9)
+            ax.add_patch(patch)
+
+            path = turn.parallel_path
+            if path is None:
+                path = placement_index % winding.parallel_paths
+            if path < 0 or path >= winding.parallel_paths:
+                raise ValueError(f"invalid parallel path {path} for winding {winding.name!r}")
+            turn_index = turn.metadata.get("turn_index")
+            if (isinstance(turn_index, bool) or not isinstance(turn_index, int)
+                    or turn_index < 0):
+                fallback_turns_by_path[path] += 1
+                turn_number = fallback_turns_by_path[path]
+            else:
+                turn_number = turn_index + 1
+                fallback_turns_by_path[path] = max(
+                    fallback_turns_by_path[path], turn_number
+                )
+            ax.text(
+                center_plot[0],
+                center_plot[1],
+                f"{prefix}{turn_number}",
+                ha="center",
+                va="center",
+                fontsize=label_fontsize,
+                color="#202020",
+                clip_on=True,
+            )
+
+    core_corners = scale * np.asarray(component.geometry.core.corners, dtype=float)
+    ax.set_xlim(core_corners[:, 0].min(), core_corners[:, 0].max())
+    ax.set_ylim(core_corners[:, 1].min(), core_corners[:, 1].max())
+    ax.set_aspect("equal", adjustable="box")
+    ax.set_xlabel(f"r [{unit}]")
+    ax.set_ylabel(f"z [{unit}]")
+    if show_mm_grid:
+        grid_spacing = scale * 1e-3
+        ax.xaxis.set_minor_locator(MultipleLocator(grid_spacing))
+        ax.yaxis.set_minor_locator(MultipleLocator(grid_spacing))
+        ax.set_axisbelow(True)
+        ax.grid(which="both", color="#dddddd", linewidth=0.5)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.set_title("Winding scheme")
     return ax
 
 
@@ -117,6 +318,9 @@ def plot_physical_field(
     levels: int = 20,
     color_scale: Literal["linear", "log"] = "linear",
     length_unit: str = "mm",
+    conductor_conductivities: Mapping[str, complex] | None = None,
+    core_permeability: complex | None = None,
+    core_conductivity: complex | None = None,
 ):
     """Plot a scalar physical field while preserving the full mesh extent.
 
@@ -127,6 +331,23 @@ def plot_physical_field(
     ``color_scale="log"`` uses logarithmic colour normalization, masking
     non-positive values and requiring at least one positive value. This
     affects field colours and the colourbar, not the spatial axis scales.
+
+    Permeability fields are shown only in the core. ``MU`` defaults to the
+    magnitude ``|B| / (mu0 * |H|)``. ``MU_REAL`` and ``MU_IMAG`` show the real
+    and signed imaginary parts of relative permeability evaluated at local
+    ``|B|`` in tesla. An explicit ``relative_permeability_model`` overrides
+    the nonlinear material, which otherwise takes precedence over mesh
+    material properties. Linear materials include their configured loss angle.
+    Lossy materials use a negative imaginary part, so use a linear colour scale
+    for ``MU_IMAG``.
+
+    All loss selectors use the same full-mesh decomposition: electrical loss
+    includes core conduction/dielectric and solid/Litz transport loss, while
+    magnetic loss includes core magnetic and Litz proximity loss. The total is
+    their sum. ``magnetic_field`` must be supplied when these losses require H.
+    ``core_permeability`` is absolute complex H/m; ``core_conductivity`` and
+    ``conductor_conductivities`` are complex S/m overrides. Nonlinear core and
+    effective Litz properties take precedence over their linear/bulk overrides.
     """
     try:
         import matplotlib.pyplot as plt
@@ -200,109 +421,56 @@ def plot_physical_field(
             )
         label = "|B|/(μ₀|H|) [-]"
     elif field in {PhysicalField.MU_REAL, PhysicalField.MU_IMAG}:
-        if magnetic_field is None:
-            raise ValueError("magnetic_field is required for permeability")
-        b_values = np.linalg.norm(magnetic_field, axis=1)
+        core_elements = np.flatnonzero(np.asarray(mesh.regions) == "core")
         core_material = (mesh.materials or {}).get("core")
-        if (
-            core_material is not None
-            and hasattr(core_material, "relative_permeability_model")
-        ):
-            relative_permeability = np.asarray(
-                core_material.relative_permeability_model(b_values), dtype=complex
-            )
-            values[:] = (
+        permeability_model = relative_permeability_model
+        if permeability_model is None and nonlinear_material is not None:
+            permeability_model = nonlinear_material.relative_permeability_at
+        if permeability_model is None:
+            permeability_model = getattr(core_material, "relative_permeability_model", None)
+        if core_elements.size:
+            if permeability_model is not None:
+                if a_phi is None:
+                    raise ValueError("a_phi is required for field-dependent permeability")
+                b_values = np.linalg.norm(
+                    magnetic_flux_density(mesh, a_phi)[core_elements], axis=1
+                )
+                relative_permeability = np.asarray(
+                    permeability_model(np.maximum(b_values, 1e-12)), dtype=complex
+                )
+            else:
+                relative_permeability = np.asarray(complex_relative_permeability(
+                    float(getattr(core_material, "relative_permeability", 1.0)),
+                    float(getattr(core_material, "permeability_loss_angle_deg", 0.0)),
+                ))
+            values[core_elements] = (
                 relative_permeability.real
                 if field is PhysicalField.MU_REAL
                 else relative_permeability.imag
             )
-        else:
-            relative = float(getattr(core_material, "relative_permeability", 1.0)) if core_material is not None else 1.0
-            values[:] = relative if field is PhysicalField.MU_REAL else 0.0
         label = "μr real [-]" if field is PhysicalField.MU_REAL else "μr imag [-]"
     else:
-        if current_densities is None: raise ValueError("current_densities is required for loss density")
+        properties = {
+            name: properties
+            for name in (mesh.conductor_regions or {})
+            if (properties := _litz_properties_for_conductor(litz_properties, name)) is not None
+        }
+        densities = loss_densities(
+            mesh, frequency, a_phi=a_phi, current_densities=current_densities,
+            magnetic_field=magnetic_field, conductivity=conductivity,
+            conductor_conductivities=conductor_conductivities, litz_properties=properties,
+            nonlinear_material=nonlinear_material, core_permeability=core_permeability,
+            core_conductivity=core_conductivity,
+        )
         if field is PhysicalField.ELECTRIC_LOSS_DENSITY:
-            for name, elements in (mesh.conductor_regions or {}).items():
-                values[elements] = electric_loss_density(
-                    current_densities[name][elements], conductivity
-                )
+            values = densities.electrical
             label = "electric loss density [W/m³]"
-        elif field is PhysicalField.LOSS_DENSITY:
-            if magnetic_field is None:
-                raise ValueError("magnetic_field is required for loss density")
-            for name, elements in (mesh.conductor_regions or {}).items():
-                conductor_litz_properties = _litz_properties_for_conductor(
-                    litz_properties, name
-                )
-                if conductor_litz_properties is None:
-                    values[elements] = electric_loss_density(
-                        current_densities[name][elements], conductivity
-                    )
-                else:
-                    values[elements] = total_litz_loss_density(
-                        current_densities[name][elements], magnetic_field[elements],
-                        conductor_litz_properties.resistivity,
-                        conductor_litz_properties.absolute_permeability,
-                        frequency,
-                    )
-            core_elements = np.flatnonzero(np.asarray(mesh.regions) == "core")
-            core_material = (mesh.materials or {}).get("core")
-            if core_elements.size and (core_material is not None or nonlinear_material is not None):
-                if nonlinear_material is not None and a_phi is not None:
-                    local_b = np.linalg.norm(
-                        magnetic_flux_density(mesh, a_phi), axis=1
-                    )
-                    core_mu = nonlinear_material.absolute_permeability_at(local_b)
-                    core_sigma = nonlinear_material.conductivity
-                else:
-                    if core_material is None:
-                        raise ValueError("core material properties are required for loss density")
-                    core_mu = MU0 * complex_relative_permeability(
-                        float(getattr(core_material, "relative_permeability", 1.0)),
-                        float(getattr(core_material, "permeability_loss_angle_deg", 0.0)),
-                    )
-                    core_sigma = complex_conductivity(
-                        float(getattr(core_material, "conductivity", 0.0)),
-                        float(getattr(core_material, "relative_permittivity", 0.0)),
-                        float(getattr(core_material, "permittivity_loss_angle_deg", 0.0)),
-                        frequency,
-                    )
-                if np.ndim(core_mu):
-                    core_mu_values = core_mu[core_elements]
-                else:
-                    core_mu_values = core_mu
-                values[core_elements] = core_magnetic_loss_density(
-                    magnetic_field[core_elements], core_mu_values, frequency
-                )
-                if a_phi is not None:
-                    electric_field = -1j * 2.0 * np.pi * frequency * (
-                        a_phi[mesh.triangles[core_elements]].mean(axis=1)
-                    )
-                    values[core_elements] += core_electric_loss_density(
-                        electric_field, core_sigma
-                    )
-            label = "loss density [W/m³]"
-        else:
-            if magnetic_field is None:
-                raise ValueError("magnetic_field is required for magnetic loss density")
-            if litz_properties is None:
-                raise ValueError("litz_properties are required for magnetic loss density")
-            plotted_litz_density = False
-            for name, elements in (mesh.conductor_regions or {}).items():
-                conductor_litz_properties = _litz_properties_for_conductor(
-                    litz_properties, name
-                )
-                if conductor_litz_properties is not None:
-                    values[elements] = magnetic_loss_density(
-                        magnetic_field[elements],
-                        conductor_litz_properties.absolute_permeability,
-                        frequency,
-                    )
-                    plotted_litz_density = True
-            if not plotted_litz_density:
-                raise ValueError("no Litz properties match the mesh conductor regions")
+        elif field is PhysicalField.MAG_LOSS_DENSITY:
+            values = densities.magnetic
             label = "magnetic loss density [W/m³]"
+        else:
+            values = densities.total
+            label = "loss density [W/m³]"
     mask = np.array([str(region) in selected for region in mesh.regions])
     values[~mask] = np.nan
     finite_values = values[np.isfinite(values)]

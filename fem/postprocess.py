@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
@@ -15,8 +15,9 @@ if TYPE_CHECKING:
     from .simulation import FrequencyDomainResult
 
 from .litz import LitzLoss, litz_loss
+from .losses import element_volumes, loss_densities
 from .nonlinear import NonlinearCoreMaterial
-from .physics import complex_conductivity, core_electric_loss_density, core_magnetic_loss_density
+from .physics import complex_conductivity
 
 MU0 = 4e-7 * np.pi
 from .preprocess import AxisymmetricMesh
@@ -24,7 +25,7 @@ from .preprocess import AxisymmetricMesh
 
 @dataclass(frozen=True)
 class WindingLosses:
-    """Per-turn and total loss for one homogenized Litz winding."""
+    """Per-physical-turn and total loss in watts for a solid or Litz winding."""
 
     per_turn: tuple[LitzLoss, ...]
 
@@ -56,66 +57,48 @@ def core_losses(
     relative_permittivity: float = 0.0,
     permittivity_loss_angle_deg: float = 0.0,
     nonlinear_material: NonlinearCoreMaterial | None = None,
+    core_permeability: complex | None = None,
+    core_conductivity: complex | None = None,
+    domain: str = "all",
 ) -> tuple[float, float, float]:
-    """Return magnetic, electrical, and total core loss in watts."""
+    """Integrate magnetic, electrical, and total core losses in watts.
+
+    ``magnetic_field`` contains peak H phasors in A/m, one two-component vector
+    per mesh element, and ``frequency`` is in Hz. ``core_permeability`` is an
+    absolute complex value in H/m and ``core_conductivity`` is in S/m; these
+    override the corresponding linear scalar/loss-angle inputs without applying
+    their loss angles again.
+
+    A nonlinear material takes precedence over linear properties and is
+    evaluated at local ``|B|`` from nodal ``a_phi`` in Wb/m. That field is also
+    required for nonzero AC core conduction/dielectric loss. Only core elements
+    are integrated, using the shared density evaluator and ``2*pi*r`` volumes.
+    ``domain="all"`` includes every ferrite element (the default);
+    ``"main_core"`` excludes shunts, and ``"shunt:<name>"`` selects one shunt.
+    """
     from .physics import complex_relative_permeability
 
-    core_indices = np.flatnonzero(np.asarray(mesh.regions) == "core")
-    magnetic_values = np.zeros(len(mesh.triangles), dtype=float)
-    if nonlinear_material is not None:
-        b_values = (
-            np.linalg.norm(magnetic_flux_density(mesh, a_phi), axis=1)
-            if a_phi is not None
-            else np.zeros(len(mesh.triangles))
-        )
-        local_mu = nonlinear_material.relative_permeability_at(b_values)
-        magnetic_values[core_indices] = core_magnetic_loss_density(
-            magnetic_field[core_indices], MU0 * local_mu[core_indices], frequency
-        )
+    densities = loss_densities(
+        mesh, frequency, a_phi=a_phi, magnetic_field=magnetic_field,
+        nonlinear_material=nonlinear_material, conductor_names=[],
+        core_permeability=(
+            core_permeability if core_permeability is not None
+            else MU0 * complex_relative_permeability(relative_permeability, loss_angle_deg)
+        ),
+        core_conductivity=core_conductivity if core_conductivity is not None else complex_conductivity(
+            conductivity, relative_permittivity, permittivity_loss_angle_deg, frequency,
+        ),
+    )
+    if domain == "all":
+        elements = np.flatnonzero(np.asarray(mesh.regions) == "core")
     else:
-        magnetic_values[core_indices] = core_magnetic_loss_density(
-            magnetic_field[core_indices],
-            MU0 * complex_relative_permeability(relative_permeability, loss_angle_deg),
-            frequency,
-        )
-    electric_values = np.zeros(len(mesh.triangles), dtype=float)
-    if a_phi is not None and (nonlinear_material is not None or conductivity > 0.0):
-        conductivity_complex = (
-            nonlinear_material.conductivity
-            if nonlinear_material is not None
-            else complex_conductivity(
-                conductivity,
-                relative_permittivity,
-                permittivity_loss_angle_deg,
-                frequency,
-            )
-        )
-        element_a_phi = np.mean(a_phi[mesh.triangles[core_indices]], axis=1)
-        electric_field = -1j * 2.0 * np.pi * frequency * element_a_phi
-        electric_values[core_indices] = core_electric_loss_density(
-            electric_field, conductivity_complex
-        )
-    magnetic_total = 0.0
-    electric_total = 0.0
-    for element in np.flatnonzero(np.asarray(mesh.regions) == "core"):
-        nodes = mesh.triangles[element]
-        xy = mesh.points[nodes]
-        area = (
-            abs(
-                np.linalg.det(
-                    np.array(
-                        [
-                            [xy[1, 0] - xy[0, 0], xy[2, 0] - xy[0, 0]],
-                            [xy[1, 1] - xy[0, 1], xy[2, 1] - xy[0, 1]],
-                        ]
-                    )
-                )
-            )
-            / 2.0
-        )
-        volume_factor = 2.0 * np.pi * float(np.mean(xy[:, 0])) * area
-        magnetic_total += volume_factor * magnetic_values[element]
-        electric_total += volume_factor * electric_values[element]
+        domains = mesh.core_domains()
+        if domain not in domains:
+            raise ValueError(f"unknown core loss domain {domain!r}; expected 'all' or {list(domains)}")
+        elements = domains[domain]
+    volumes = element_volumes(mesh)[elements]
+    magnetic_total = np.dot(volumes, densities.magnetic[elements])
+    electric_total = np.dot(volumes, densities.electrical[elements])
     return float(magnetic_total), float(electric_total), float(magnetic_total + electric_total)
 
 
@@ -131,36 +114,24 @@ def winding_copper_losses(
     conductivity: float = 58e6,
     conductor_names: list[str] | None = None,
 ) -> WindingLosses:
-    """Return classical solid-conductor loss for each turn and the winding."""
-    if conductivity <= 0.0:
-        raise ValueError("conductivity must be positive")
-    names = conductor_names or [
-        f"conductor_{index}" for index in range(len(mesh.conductor_regions or {}))
-    ]
-    losses = []
-    for name in names:
-        density = np.asarray(current_densities[name])
-        loss = 0.0
-        for element in np.asarray(mesh.conductor_regions[name], dtype=int):
-            nodes = mesh.triangles[element]
-            xy = mesh.points[nodes]
-            area = (
-                abs(
-                    np.linalg.det(
-                        np.array(
-                            [
-                                [xy[1, 0] - xy[0, 0], xy[2, 0] - xy[0, 0]],
-                                [xy[1, 1] - xy[0, 1], xy[2, 1] - xy[0, 1]],
-                            ]
-                        )
-                    )
-                )
-                / 2.0
-            )
-            radius = float(np.mean(xy[:, 0]))
-            loss += 0.5 * 2.0 * np.pi * radius * area * abs(density[element]) ** 2 / conductivity
-        losses.append(LitzLoss(float(loss), 0.0))
-    return WindingLosses(tuple(losses))
+    """Integrate solid-conductor Joule losses in watts from peak J in A/m^2.
+
+    ``conductivity`` is bulk S/m. Density arrays follow full mesh element order;
+    ``conductor_names`` selects physical turns in the requested output order.
+    This mesh-only helper cannot infer Litz construction. Use the model-aware
+    result's ``winding_losses()`` for effective bundle transport/proximity loss.
+    """
+    names = list(mesh.conductor_regions or {}) if conductor_names is None else conductor_names
+    densities = loss_densities(
+        mesh, 0.0, current_densities=current_densities, conductivity=conductivity,
+        conductor_names=names, include_core=False,
+    )
+    volumes = element_volumes(mesh)
+    return WindingLosses(tuple(
+        LitzLoss(float(np.dot(volumes[elements], densities.electrical[elements])), 0.0)
+        for name in names
+        for elements in [np.asarray(mesh.conductor_regions[name], dtype=int)]
+    ))
 
 
 def analytical_dc_winding_resistances(
@@ -179,7 +150,7 @@ def analytical_dc_winding_resistances(
     materials_by_name = {material.name: material for material in component.materials}
     resistances_ohm = {}
     for winding in component.windings:
-        bundle_resistance_sum_ohm = 0.0
+        terminal_resistance_ohm = 0.0
         for turn in winding.turns:
             conductor_name = turn.conductor or winding.conductor
             conductor = conductors_by_name.get(conductor_name)
@@ -210,13 +181,17 @@ def analytical_dc_winding_resistances(
 
             strand_area_m2 = np.pi * conductor.strand_diameter**2 / 4.0
             copper_area_m2 = conductor.strands * strand_area_m2
-            bundle_resistance_sum_ohm += (
+            turn_resistance_ohm = (
                 2.0 * np.pi * turn_radius_m
                 / (material.conductivity * copper_area_m2)
             )
-        resistances_ohm[winding.name] = (
-            bundle_resistance_sum_ohm / winding.parallel_paths**2
-        )
+            current_fraction = (
+                turn.current_fraction
+                if turn.current_fraction is not None
+                else 1.0 / winding.parallel_paths
+            )
+            terminal_resistance_ohm += turn_resistance_ohm * current_fraction**2
+        resistances_ohm[winding.name] = terminal_resistance_ohm
     return resistances_ohm
 
 
@@ -558,6 +533,12 @@ class TransformerEquivalent:
     leakage_secondary_h: float
     secondary_series_inductance_h: float
     reciprocity_error_h: float
+    equivalent_type: Literal[
+        "physical_turns_ratio",
+        "balanced_leakage",
+        "primary_concentrated_leakage",
+        "secondary_concentrated_leakage",
+    ] = "balanced_leakage"
 
     @property
     def leakage_secondary_referred_primary_h(self) -> float:
@@ -576,7 +557,7 @@ class TransformerEquivalent:
         return (self.transformer_leakage_referred_primary_h
                 + self.external_inductance_referred_primary_h)
 
-    def to_dict(self) -> dict[str, float]:
+    def to_dict(self) -> dict[str, float | str]:
         return {
             **asdict(self),
             "leakage_secondary_referred_primary_h": self.leakage_secondary_referred_primary_h,
@@ -586,12 +567,14 @@ class TransformerEquivalent:
         }
 
     def print(self) -> None:
+        print(f"Equivalent type: {self.equivalent_type}")
         print(f"Ideal turns ratio: {self.turns_ratio:.6f}:1")
         print(f"Coupling coefficient: {self.coupling_coefficient:.8f}")
         for label, value in (
             ("Primary magnetizing inductance", self.magnetizing_primary_h),
             ("Primary series leakage", self.leakage_primary_h),
             ("Secondary series leakage", self.leakage_secondary_h),
+            ("Secondary series leakage referred to primary", self.leakage_secondary_referred_primary_h),
             ("Transformer-only leakage referred to primary", self.transformer_leakage_referred_primary_h),
             ("External secondary series inductance", self.secondary_series_inductance_h),
             ("External inductance referred to primary", self.external_inductance_referred_primary_h),
@@ -606,14 +589,25 @@ def transformer_equivalent(
     matrix_h: np.ndarray,
     *,
     secondary_series_inductance_h: float = 0.0,
+    equivalent_type: Literal[
+        "physical_turns_ratio",
+        "balanced_leakage",
+        "primary_concentrated_leakage",
+        "secondary_concentrated_leakage",
+    ] = "balanced_leakage",
+    physical_turns_ratio: float | None = None,
 ) -> TransformerEquivalent:
     """Extract an inductive T-model from a primary/secondary 2x2 matrix in H.
 
-    Uses real self-inductances, the mean real mutual term, and
-    n=sqrt(L11/L22). The input matrix is not changed. Losses remain in the
-    original complex matrix and are not represented by this inductive model.
-    Optional external secondary series inductance is referred by n squared;
-    it does not change the extracted ratio or intrinsic winding parameters.
+    Uses real self-inductances and the mean real mutual term. ``equivalent_type``
+    selects the referral ratio or the side on which leakage is concentrated.
+    The default, ``balanced_leakage``, uses n=sqrt(L11/L22). The
+    ``physical_turns_ratio`` type requires the positive physical ratio as an
+    additional argument. The two concentrated-leakage types choose n so that
+    the secondary or primary leakage, respectively, is zero. Ratios are signed
+    when needed to preserve mutual-inductance polarity. The input matrix is not
+    changed; losses remain in the original complex matrix. Optional external
+    secondary series inductance is referred by the selected ratio squared.
     """
     matrix = np.asarray(matrix_h, dtype=complex)
     if matrix.shape != (2, 2) or not np.isfinite(matrix).all():
@@ -625,7 +619,31 @@ def transformer_equivalent(
     if l11 <= 0 or l22 <= 0:
         raise ValueError("self-inductances must be positive")
     mutual = float((matrix[0, 1].real + matrix[1, 0].real) / 2.0)
-    ratio = float(np.sqrt(l11 / l22))
+    equivalent_types = {
+        "physical_turns_ratio",
+        "balanced_leakage",
+        "primary_concentrated_leakage",
+        "secondary_concentrated_leakage",
+    }
+    if equivalent_type not in equivalent_types:
+        raise ValueError(f"equivalent_type must be one of {sorted(equivalent_types)}")
+    if equivalent_type == "physical_turns_ratio":
+        if physical_turns_ratio is None:
+            raise ValueError("physical_turns_ratio is required for this equivalent_type")
+        ratio = float(physical_turns_ratio)
+        if not np.isfinite(ratio) or ratio <= 0.0:
+            raise ValueError("physical_turns_ratio must be finite and positive")
+    else:
+        if physical_turns_ratio is not None:
+            raise ValueError("physical_turns_ratio is only valid for equivalent_type='physical_turns_ratio'")
+        if equivalent_type == "balanced_leakage":
+            ratio = float(np.sqrt(l11 / l22))
+        elif mutual == 0.0:
+            raise ValueError("concentrated-leakage equivalents require non-zero mutual inductance")
+        elif equivalent_type == "primary_concentrated_leakage":
+            ratio = mutual / l22
+        else:
+            ratio = l11 / mutual
     magnetizing = ratio * mutual
     return TransformerEquivalent(
         turns_ratio=ratio,
@@ -635,6 +653,7 @@ def transformer_equivalent(
         leakage_secondary_h=l22 - mutual / ratio,
         secondary_series_inductance_h=external,
         reciprocity_error_h=float(abs(matrix[0, 1] - matrix[1, 0])),
+        equivalent_type=equivalent_type,
     )
 
 

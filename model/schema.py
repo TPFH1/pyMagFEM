@@ -8,8 +8,11 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from math import isfinite
 from pathlib import Path
 from typing import Any
+
+from .volumes import ComponentVolumeSummary
 
 SCHEMA_VERSION = 1
 
@@ -86,6 +89,22 @@ class TurnPlacement:
     circuit: str = "circuit_1"
     current_sign: float = 1.0
     metadata: dict[str, Any] = field(default_factory=dict)
+    parallel_path: int | None = None
+    current_fraction: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.parallel_path is not None and (
+            isinstance(self.parallel_path, bool)
+            or not isinstance(self.parallel_path, int)
+            or self.parallel_path < 0
+        ):
+            raise ValueError("parallel_path must be a non-negative integer")
+        if self.current_fraction is not None and (
+            isinstance(self.current_fraction, bool)
+            or not isfinite(self.current_fraction)
+            or not 0.0 < self.current_fraction <= 1.0
+        ):
+            raise ValueError("current_fraction must be finite and in (0, 1]")
 
 
 @dataclass
@@ -163,6 +182,12 @@ class FEMModel:
     extensions: dict[str, Any] = field(default_factory=dict)
     _legacy: dict[str, Any] = field(default_factory=dict, repr=False)
 
+    def physical_volume_summary(self) -> ComponentVolumeSummary:
+        """Return the physical core-material and copper volumes for this model."""
+        from .volumes import physical_volume_summary
+
+        return physical_volume_summary(self)
+
     def legacy_geometry(self) -> dict[str, Any]:
         """Return the normalized flat geometry mapping used by the FEM backend."""
         if self._legacy:
@@ -188,8 +213,10 @@ class FEMModel:
         conductor_heights = []
         conductor_radii = []
         conductors_by_name = {item.name: item for item in conductors}
+        conductor_parallel_paths = []
+        conductor_parallel_path_ids = []
         for winding in self.windings:
-            for turn in winding.turns:
+            for turn_index, turn in enumerate(winding.turns):
                 definition = conductors_by_name.get(
                     turn.conductor or winding.conductor, conductor
                 )
@@ -213,17 +240,31 @@ class FEMModel:
                 winding_names.append(winding.name)
                 winding_circuits.append(turn.circuit or winding.circuit)
                 conductor_signs.append(float(turn.current_sign))
-                conductor_current_fractions.append(1.0 / winding.parallel_paths)
+                conductor_current_fractions.append(
+                    turn.current_fraction
+                    if turn.current_fraction is not None
+                    else 1.0 / winding.parallel_paths
+                )
+                conductor_parallel_paths.append(winding.parallel_paths)
+                conductor_parallel_path_ids.append(
+                    turn.parallel_path
+                    if turn.parallel_path is not None
+                    else turn_index % winding.parallel_paths
+                )
         return {
             "core_type": self.geometry.core.extra.get("core_type", "Single"),
             "p_outer": self.geometry.core.corners,
             "p_ww": self.geometry.winding_window.corners,
+            "p_shunt_corners": [shunt.corners for shunt in self.geometry.shunts],
+            "shunt_names": [shunt.name for shunt in self.geometry.shunts],
             "p_air_gap_center": [g.center for g in gaps if g.center is not None],
             "widths_air_gap": [float((g.size or [0, 0])[0]) for g in gaps],
             "lengths_air_gap": [float((g.size or [0, 0])[1]) for g in gaps],
             "p_cond_center_1": turn_centers,
             "conductor_signs": conductor_signs,
             "conductor_current_fractions": conductor_current_fractions,
+            "conductor_parallel_paths": conductor_parallel_paths,
+            "conductor_parallel_path_ids": conductor_parallel_path_ids,
             "conductor_windings": winding_names,
             "conductor_circuits": winding_circuits,
             "radius_cond_1": radius,
@@ -284,10 +325,27 @@ def normalize(source: str | Path | Mapping[str, Any] | FEMModel) -> FEMModel:
         g = data.get("geometry", {})
         core = _region(g.get("core", {}), "core", "core")
         window = _region(g.get("winding_window", g.get("window", {})), "winding_window")
+        core_material = core.material
         gaps = [_region(x, f"air_gap_{i + 1}") for i, x in enumerate(g.get("air_gaps", []))]
-        geometry = Geometry(g.get("coordinate_system", "axisymmetric_rz"), core, gaps,
-                            [_region(x, f"shunt_{i + 1}") for i, x in enumerate(g.get("shunts", []))], window,
-                            {k: v for k, v in g.items() if k not in {"coordinate_system", "core", "air_gaps", "shunts", "winding_window", "window"}})
+        geometry_extra = dict(g.get("extra", {}))
+        geometry_extra.update({
+            key: value
+            for key, value in g.items()
+            if key not in {
+                "coordinate_system", "core", "air_gaps", "shunts", "winding_window", "window", "extra",
+            }
+        })
+        geometry = Geometry(
+            g.get("coordinate_system", "axisymmetric_rz"),
+            core,
+            gaps,
+            [
+                _region(x, f"shunt_{i + 1}", core_material)
+                for i, x in enumerate(g.get("shunts", []))
+            ],
+            window,
+            geometry_extra,
+        )
         model = FEMModel(schema=str(data.get("schema", "pyMagBEM")), version=version, geometry=geometry)
         model.materials = [
             Material(
@@ -306,7 +364,28 @@ def normalize(source: str | Path | Mapping[str, Any] | FEMModel) -> FEMModel:
             for x in data.get("materials", [])
         ]
         model.conductors = [Conductor(str(x["name"]), **{k: x[k] for k in ("shape", "construction", "radius", "width", "height", "strands", "strand_diameter", "material") if k in x}, metadata=dict(x.get("metadata", {}))) for x in data.get("conductors", [])]
-        model.windings = [Winding(str(x["name"]), [TurnPlacement(list(t["center"]), t.get("conductor", "conductor_1"), t.get("circuit", "circuit_1"), float(t.get("current_sign", 1.0)), dict(t.get("metadata", {}))) for t in x.get("turns", [])], x.get("conductor", "conductor_1"), x.get("circuit", "circuit_1"), dict(x.get("metadata", {})), parallel_paths=x.get("parallel_paths", 1)) for x in data.get("windings", [])]
+        model.windings = [
+            Winding(
+                str(x["name"]),
+                [
+                    TurnPlacement(
+                        list(t["center"]),
+                        t.get("conductor", "conductor_1"),
+                        t.get("circuit", "circuit_1"),
+                        float(t.get("current_sign", 1.0)),
+                        dict(t.get("metadata", {})),
+                        t.get("parallel_path"),
+                        t.get("current_fraction"),
+                    )
+                    for t in x.get("turns", [])
+                ],
+                x.get("conductor", "conductor_1"),
+                x.get("circuit", "circuit_1"),
+                dict(x.get("metadata", {})),
+                parallel_paths=x.get("parallel_paths", 1),
+            )
+            for x in data.get("windings", [])
+        ]
         model.circuits = [Circuit(str(x["name"]), int(x.get("turns", 0)), float(x.get("current", 0.0)), x.get("voltage"), dict(x.get("metadata", {}))) for x in data.get("circuits", [])]
         model.metadata = Metadata(**{k: data.get("metadata", {}).get(k, getattr(Metadata(), k)) for k in ("name", "description", "author", "units")}, extra=dict(data.get("metadata", {}).get("extra", {})))
         model.excitation = Excitation(**{k: data.get("excitation", {}).get(k, getattr(Excitation(), k)) for k in ("type", "frequency", "phasor_convention", "time", "circuits")}, metadata=dict(data.get("excitation", {}).get("metadata", {})))
@@ -340,6 +419,50 @@ def validate(model: FEMModel | Mapping[str, Any]) -> FEMModel:
         raise ValueError("geometry.core.corners is required")
     if model.geometry.winding_window is None or not model.geometry.winding_window.corners:
         raise ValueError("geometry.winding_window.corners is required")
+    core = model.geometry.core
+    window = model.geometry.winding_window
+    window_bounds = (
+        min(point[0] for point in window.corners),
+        max(point[0] for point in window.corners),
+        min(point[1] for point in window.corners),
+        max(point[1] for point in window.corners),
+    )
+    shunt_bounds = []
+    for shunt in model.geometry.shunts:
+        if shunt.material != core.material:
+            raise ValueError(
+                f"magnetic shunt {shunt.name!r} must use the core material "
+                f"{core.material!r}"
+            )
+        if len(shunt.corners) < 4 or any(len(point) < 2 for point in shunt.corners):
+            raise ValueError(f"magnetic shunt {shunt.name!r} requires rectangular corners")
+        coordinates = [
+            (float(point[0]), float(point[1]))
+            for point in shunt.corners
+        ]
+        if not all(isfinite(value) for point in coordinates for value in point):
+            raise ValueError(f"magnetic shunt {shunt.name!r} corners must be finite")
+        bounds = (
+            min(point[0] for point in coordinates),
+            max(point[0] for point in coordinates),
+            min(point[1] for point in coordinates),
+            max(point[1] for point in coordinates),
+        )
+        if (
+            bounds[0] < window_bounds[0]
+            or bounds[1] > window_bounds[1]
+            or bounds[2] < window_bounds[2]
+            or bounds[3] > window_bounds[3]
+            or bounds[0] >= bounds[1]
+            or bounds[2] >= bounds[3]
+        ):
+            raise ValueError(f"magnetic shunt {shunt.name!r} must fit inside the winding window")
+        for previous in shunt_bounds:
+            radial_overlap = min(bounds[1], previous[1]) - max(bounds[0], previous[0])
+            axial_overlap = min(bounds[3], previous[3]) - max(bounds[2], previous[2])
+            if radial_overlap > 1e-12 and axial_overlap > 1e-12:
+                raise ValueError("magnetic shunts must not overlap")
+        shunt_bounds.append(bounds)
     if not model.conductors and model.windings:
         raise ValueError("at least one conductor is required for windings")
     circuit_names = {c.name for c in model.circuits}
@@ -348,7 +471,7 @@ def validate(model: FEMModel | Mapping[str, Any]) -> FEMModel:
         if unknown:
             raise ValueError(f"excitation references unknown circuits: {sorted(unknown)}")
     for conductor in model.conductors:
-        if conductor.shape not in {"round", "rectangle"}:
+        if conductor.shape not in {"round", "rectangular"}:
             raise ValueError(f"unsupported conductor shape: {conductor.shape}")
         if conductor.construction not in {"solid", "litz"}:
             raise ValueError(f"unsupported conductor construction: {conductor.construction}")

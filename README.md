@@ -36,6 +36,18 @@ Install the notebook, test, and development tools with:
 python -m pip install -e ".[dev]"
 ```
 
+Nonlinear measured core materials use the fitted `materialdatabase.Data` API
+(materialdatabase 0.4.0 or newer). Released PyPI versions up to 0.3.0 do not
+provide it, so install materialdatabase as an editable package from a local
+clone of [upb-lea/materialdatabase](https://github.com/upb-lea/materialdatabase),
+for example a sibling checkout:
+
+```bash
+python -m pip install -e ../materialdatabase
+```
+
+Restart running notebook kernels after installing it.
+
 ## Quick start
 
 Import the solver and model APIs through the public package namespace:
@@ -343,6 +355,42 @@ Material APIs use relative permeability. Internal calculations convert it to
 absolute permeability in H/m using
 $\mu=\mu_0\mu_r$. Nonlinear material adapters expose both relative and absolute
 permeability consistently.
+
+### Nonlinear Materials from materialdatabase
+
+`fem.material_from_materialdatabase` converts fitted materialdatabase objects
+into a `fem.NonlinearCoreMaterial` at one frequency in Hz and temperature in
+°C. Pass it to `solve()` or `solve_voltage()` under the core material tag:
+
+```python
+import materialdatabase as mdb
+
+material_data = mdb.Data()
+permeability = material_data.get_complex_permeability(
+	material=mdb.Material.N49,
+	data_source=mdb.DataSource.LEA_MTB,
+	pv_fit_function=mdb.FitFunction.enhancedSteinmetz,
+)
+permittivity = material_data.get_complex_permittivity(
+	material=mdb.Material.N49,
+	data_source=mdb.DataSource.LEA_MTB,
+)
+core = fem.material_from_materialdatabase(
+	permeability,
+	permittivity,
+	frequency=frequency_hz,
+	temperature=core_temperature_c,
+)
+result = simulation.solve(nonlinear_materials={"core": core})
+```
+
+The permeability object must provide
+`fit_real_and_imaginary_part_at_f_and_T(frequency, temperature, b)`. The
+permittivity object must provide
+`fit_real_and_imaginary_part_at_f_and_T(frequency, temperature)`. Passing
+`None` for permittivity sets the nonlinear core conductivity to zero, omitting
+dielectric losses. It does not fall back to the static core `model.Material`
+properties.
 
 ## Development
 

@@ -33,6 +33,30 @@ class HeatSource:
         self.density_w_per_m3 = np.zeros(len(mesh.triangles), dtype=float)
         self.contributions: list[HeatSourceContribution] = []
 
+    def copy(self) -> HeatSource:
+        """Copy the heat-source densities without copying the mesh."""
+        result = HeatSource(self.mesh)
+        result.density_w_per_m3 = self.density_w_per_m3.copy()
+        result.contributions = list(self.contributions)
+        return result
+
+    def add_uniform_exchange(
+        self, domain: str, *, outward_w: float, name: str | None = None,
+    ) -> HeatSource:
+        """Add a signed outward heat exchange, uniformly distributed over a domain."""
+        if not np.isfinite(outward_w):
+            raise ValueError("outward_w must be finite")
+        elements = self._domain_elements((domain,))
+        volume = float(np.sum(element_volumes(self.mesh)[elements]))
+        if volume <= 0.0:
+            raise ValueError(f"thermal domain {domain!r} has no positive volume")
+        values = np.zeros(len(self.mesh.triangles), dtype=float)
+        values[elements] = -float(outward_w) / volume
+        return self._add(
+            values, (domain,), name=name or f"exchange:{domain}",
+            warn_negative=False,
+        )
+
     def add_uniform(
         self,
         domain: str,
@@ -216,12 +240,13 @@ class HeatSource:
         values: np.ndarray,
         domains: Iterable[str],
         *,
-        replace: bool,
+        replace: bool = False,
         name: str,
+        warn_negative: bool = True,
     ) -> HeatSource:
         if not np.all(np.isfinite(values)):
             raise ValueError("heat density must contain only finite values")
-        if np.any(values < 0):
+        if warn_negative and np.any(values < 0):
             warnings.warn(
                 "heat source contains negative density values",
                 RuntimeWarning,

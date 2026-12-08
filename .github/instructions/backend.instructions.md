@@ -45,6 +45,8 @@ in the [project README](../../README.md).
   interface layers; [`fem/thermal_sources.py`](../../fem/thermal_sources.py)
   composes volumetric heat sources; [`fem/thermal.py`](../../fem/thermal.py)
   solves steady axisymmetric conduction and reports temperatures and heat balance.
+  [`fem/thermal_connectors.py`](../../fem/thermal_connectors.py) couples signed,
+  lumped connector heat flows to domain-mean temperatures by damped iteration.
   It also returns elementwise heat-flux density and plots its magnitude and direction.
   `fem.plot_thermal_scheme()` overlays bobbin and interface domains and explicit
   boundary conditions on the winding layout; thermal plots accept metres or millimetres.
@@ -74,6 +76,10 @@ in the [project README](../../README.md).
   conductivity and exposed non-axis boundary condition is explicit. Thermal
   conduction currently assumes full axisymmetry and omits convection,
   radiation, transient storage, and temperature-dependent properties.
+- Connector heat flow is transport, not electromagnetic generation. Preserve
+  the original source and report signed applied connector flow separately from
+  net FEM input and boundary reactions. Endpoint mappings follow idealized
+  path-local placement ordering, not a validated wiring network.
 - The optional inner-clearance bobbin is an air-equivalent electromagnetic
   region and a distinct thermal domain. Its conforming boundary is inserted
   before the EM solve; conductor and shunt overlaps are invalid. Assign its

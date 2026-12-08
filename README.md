@@ -255,6 +255,38 @@ interpolation because the original electromagnetic elements are a prefix of
 the thermal mesh. Sweeps and multi-solve loss accounting can add contributions
 from their own result arrays independently.
 
+For Litz winding ends, `winding_end_connectors()` creates one lumped thermal
+link at each end of every parallel path. Each link uses the strand copper
+cross-section and its specified full length. The endpoint allocation follows
+the model's idealized path IDs and turn ordering, not verified wiring; contact
+resistance is not included. Supply the copper thermal conductivity, length,
+and reservoir temperature explicitly:
+
+```python
+connectors = fem.winding_end_connectors(
+    component, length_m=connector_length_m,
+    copper_conductivity_w_per_m_k=copper_thermal_conductivity_w_per_m_k,
+    cold_temperature_c=heatsink_temperature_c,
+)
+coupled = fem.solve_thermal_with_connectors(
+    thermal_mesh, materials=materials, domain_materials=domain_materials,
+    heat_source=heat, boundary_conditions=boundary_conditions,
+    connectors=connectors, temperature_tolerance_k=1.0,
+)
+thermal = coupled.thermal_result
+print(coupled.generated_heat_w, coupled.connector_heat_flow_w)
+print(coupled.energy_balance_residual_w)
+```
+
+The damped iteration starts with zero connector flow, compares each assumed
+hot temperature with its solved domain volume mean, and raises on failure to
+converge. Applied connector flow is signed and may heat the component when
+the reservoir is hotter. `connector_flows` records the applied flow and both
+temperatures; they need only agree within the requested tolerance. The
+original source is unchanged, and generated heat equals outward boundary
+flow plus signed connector flow. The FEM solution instead reports the net
+heat input after connector exchange.
+
 Boundary conditions are explicit for every exposed non-axis boundary:
 `FixedTemperature` or `Insulated`. The axis at `r=0` is always insulated by
 symmetry. The solver rejects incompatible fixed temperatures at shared corner

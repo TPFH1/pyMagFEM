@@ -19,14 +19,125 @@ from fem import (
     solve_thermal,
 )
 from model import (
+    Circuit,
+    Conductor,
     FEMModel,
     Geometry,
     Material,
     Region,
     ThermalProperties,
     ThermalSettings,
+    TurnPlacement,
+    Winding,
     normalize,
 )
+
+
+def test_winding_end_connectors_follow_path_local_order_and_handle_one_turn():
+    wire = Conductor("wire", construction="litz", strands=400, strand_diameter=70e-6)
+    turns = [
+        TurnPlacement([0.0, 0.0], conductor="wire", parallel_path=path,
+                      metadata={"turn_index": index})
+        for path, index in [(0, 0), (1, 0), (0, 1), (1, 1)]
+    ]
+    component = FEMModel(
+        conductors=[wire],
+        windings=[
+            Winding("primary", turns=turns, circuit="p", parallel_paths=2),
+            Winding("secondary", turns=[TurnPlacement([0, 0], conductor="wire")],
+                    circuit="s"),
+        ],
+        circuits=[Circuit("p", turns=2), Circuit("s", turns=1)],
+    )
+    connectors = fem.winding_end_connectors(
+        component, length_m=0.03, copper_conductivity_w_per_m_k=400,
+        cold_temperature_c=55,
+    )
+    assert [link.domain for link in connectors] == [
+        "conductor_0", "conductor_2", "conductor_1", "conductor_3",
+        "conductor_4", "conductor_4",
+    ]
+    assert 1 / connectors[0].conductance_w_per_k == pytest.approx(48.7209, rel=1e-5)
+    turns[1].metadata.clear()
+    with pytest.raises(ValueError, match="turn_index"):
+        fem.winding_end_connectors(
+            component, length_m=0.03, copper_conductivity_w_per_m_k=400,
+            cold_temperature_c=55,
+        )
+    turns[1].metadata["turn_index"] = 0
+    turns[2].metadata["turn_index"] = 0
+    with pytest.raises(ValueError, match="turn ordering"):
+        fem.winding_end_connectors(
+            component, length_m=0.03, copper_conductivity_w_per_m_k=400,
+            cold_temperature_c=55,
+        )
+
+
+@pytest.mark.parametrize("cold_c, expected_sign", [(0.0, 1), (100.0, -1)])
+def test_connector_thermal_iteration_balances_heat_and_preserves_generation(cold_c, expected_sign):
+    mesh = build_thermal_mesh(rectangular_mesh())
+    source = HeatSource(mesh).add_uniform("window", total_w=10.0)
+    original_density = source.density_w_per_m3.copy()
+    boundaries = {"top": Insulated(), "right": FixedTemperature(20.0), "bottom": Insulated()}
+    materials = {"window": ThermalMaterial(1.0)}
+    baseline = solve_thermal(mesh, materials=materials, heat_source=source,
+                             boundary_conditions=boundaries)
+    one_watt_sink = source.copy().add_uniform_exchange("window", outward_w=1.0)
+    cooled = solve_thermal(mesh, materials=materials, heat_source=one_watt_sink,
+                           boundary_conditions=boundaries)
+    baseline_mean = baseline.domain_temperatures["window"].volume_mean_c
+    thermal_resistance = baseline_mean - cooled.domain_temperatures["window"].volume_mean_c
+    links = (
+        fem.ThermalConnector("first", "window", 10.0, cold_c),
+        fem.ThermalConnector("last", "window", 10.0, cold_c),
+    )
+    result = fem.solve_thermal_with_connectors(
+        mesh, materials=materials, heat_source=source, connectors=links,
+        boundary_conditions=boundaries, temperature_tolerance_k=1e-8, max_iterations=300,
+    )
+    assert result.iterations > 1
+    assert result.max_temperature_difference_k < 1e-8
+    assert expected_sign * result.connector_heat_flow_w > 0
+    assert result.connector_heat_flow_w == pytest.approx(
+        20.0 * (baseline_mean - cold_c) / (1.0 + 20.0 * thermal_resistance),
+        abs=3e-7,
+    )
+    assert result.generated_heat_w == pytest.approx(10)
+    assert result.thermal_result.total_heat_input_w == pytest.approx(
+        10 - result.connector_heat_flow_w
+    )
+    assert result.energy_balance_residual_w == pytest.approx(0, abs=1e-9)
+    for flow in result.connector_flows:
+        assert flow.outward_w == pytest.approx(
+            flow.connector.conductance_w_per_k * (flow.assumed_hot_temperature_c - cold_c)
+        )
+        assert abs(flow.solved_hot_temperature_c - flow.assumed_hot_temperature_c) < 1e-8
+    np.testing.assert_array_equal(source.density_w_per_m3, original_density)
+    assert len(source.contributions) == 1
+
+
+def test_explicit_heat_exchange_preserves_negative_source_warning():
+    mesh = build_thermal_mesh(rectangular_mesh())
+    with pytest.warns(RuntimeWarning, match="negative density"):
+        HeatSource(mesh).add_uniform("window", total_w=-1)
+    source = HeatSource(mesh).add_uniform_exchange("window", outward_w=1)
+    assert source.total_w() == pytest.approx(-1)
+    assert source.contributions[0].total_w == pytest.approx(-1)
+
+
+def test_connector_thermal_iteration_reports_nonconvergence():
+    mesh = build_thermal_mesh(rectangular_mesh())
+    with pytest.raises(RuntimeError, match="did not converge"):
+        fem.solve_thermal_with_connectors(
+            mesh,
+            materials={"window": ThermalMaterial(1.0)},
+            heat_source=HeatSource(mesh).add_uniform("window", total_w=10),
+            connectors=[fem.ThermalConnector("lead", "window", 1.0, 0.0)],
+            boundary_conditions={
+                "top": Insulated(), "right": FixedTemperature(20.0), "bottom": Insulated(),
+            },
+            max_iterations=1,
+        )
 
 
 def rectangular_mesh():

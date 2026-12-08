@@ -12,7 +12,7 @@ description: "Use when extending WindingSection, physical conductor counts, para
 - All sections of one logical winding use the same `parallel_paths`. Section order defines the physical chamber order for the selected radial or axial scheme.
 - Under the current ideal-sharing model, conductor path IDs are assigned round-robin across the ordered sections. A path-local `turn_index` is recorded on each placement. This deterministic allocation is a convenience under equal sharing, not a complete electrical connection model.
 - Every physical conductor location affects the electromagnetic solution. This applies to solid conductors and Litz bundles; Litz strands are homogenized rather than individually positioned.
-- `TurnPlacement` stores `parallel_path` and `current_fraction`, but solver current distribution and most post-processing use the equal fraction `1 / parallel_paths`. Path IDs are not yet used to solve an electrical network.
+- `TurnPlacement` stores `parallel_path` and `current_fraction`. The high-level compiler assigns equal fractions of `1 / parallel_paths`; current distribution and post-processing consume the placement fractions. Model-to-mesh conversion falls back to `1 / parallel_paths` when a placement fraction is absent. Path IDs are not yet used to solve an electrical network.
 - `winding_voltages()` calculates local per-conductor voltages. `winding_terminal_voltages()` combines them using current fractions and does not report per-path voltage sums or solve branch-voltage mismatch.
 
 ## Imbalanced-Sharing Work

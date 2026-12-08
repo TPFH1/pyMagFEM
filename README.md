@@ -197,6 +197,13 @@ top-right or bottom-right domain; an omitted corner thickness inherits the
 corresponding side thickness. Each active layer has a material name and at
 least one element through its thickness.
 
+For a full-height inner-clearance bobbin, set
+`component.geometry.bobbin = layout.inner_bobbin()` before creating the
+electromagnetic mesh. It is an air-equivalent electromagnetic region and a
+separate `bobbin` thermal domain; explicitly assign its thermal conductivity.
+The rectangle must not overlap conductors or magnetic shunts. Adding it
+fragments the electromagnetic mesh, so rerun electromagnetic solves.
+
 ```python
 thermal_mesh = fem.build_thermal_mesh(
     mesh,
@@ -256,6 +263,11 @@ element temperatures, per-domain statistics, boundary heat flows, and an
 energy-balance residual; `plot_temperature(show_tim=False)` hides the interface
 layers for a core/window view, and `report()` returns a JSON-serializable
 summary.
+
+`heat_flux_density_w_per_m2` contains elementwise radial and axial components
+of `-k grad(T)`. `plot_heat_flux_density()` shows their magnitude and normalized
+direction arrows. These piecewise-constant FEM fluxes are not the conservative
+boundary reaction heat flows reported by the solver.
 
 To compare the component and its cooling setup with the temperature field, use
 the thermal mesh and the same boundary conditions and material mapping passed

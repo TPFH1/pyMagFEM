@@ -47,8 +47,6 @@ def rectangular_mesh():
             "p_ww": [[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 1.0]],
         },
     )
-
-
 def cylinder_mesh(radial_elements):
     radii = np.linspace(0.0, 1.0, radial_elements + 1)
     points = np.asarray([[r, z] for z in (-0.5, 0.5) for r in radii])
@@ -182,6 +180,46 @@ def test_thermal_solve_conserves_heat_and_requires_explicit_materials_and_bounda
             heat_source=source,
             boundary_conditions={"top": FixedTemperature(20.0)},
         )
+
+
+def test_heat_flux_density_respects_anisotropy_and_plots_direction():
+    mesh = build_thermal_mesh(rectangular_mesh())
+    result = solve_thermal(
+        mesh,
+        materials={"window": ThermalMaterial(7.0, 3.0)},
+        heat_source=HeatSource(mesh),
+        boundary_conditions={
+            "top": FixedTemperature(40.0),
+            "bottom": FixedTemperature(20.0),
+            "right": Insulated(),
+        },
+    )
+    np.testing.assert_allclose(result.heat_flux_density_w_per_m2[:, 0], 0.0, atol=1e-12)
+    np.testing.assert_allclose(result.heat_flux_density_w_per_m2[:, 1], -60.0, atol=1e-12)
+    axes = result.plot_heat_flux_density(length_unit="mm")
+    assert axes.get_xlabel() == "Radius r [mm]"
+    assert len(axes.collections) >= 2
+    plt.close(axes.figure)
+
+
+def test_radial_heat_flux_for_uniform_cylindrical_heating():
+    mesh = build_thermal_mesh(cylinder_mesh(40))
+    result = solve_thermal(
+        mesh,
+        materials={"window": ThermalMaterial(7.0, 3.0)},
+        heat_source=HeatSource(mesh).add_uniform("window", density_w_per_m3=1.0),
+        boundary_conditions={
+            "top": Insulated(),
+            "bottom": Insulated(),
+            "right": FixedTemperature(20.0),
+        },
+    )
+    centroid_r = mesh.points[mesh.triangles, 0].mean(axis=1)
+    np.testing.assert_allclose(
+        result.heat_flux_density_w_per_m2[:, 0], centroid_r / 2,
+        rtol=0.05, atol=0.006,
+    )
+    np.testing.assert_allclose(result.heat_flux_density_w_per_m2[:, 1], 0, atol=0.002)
 
 
 @pytest.mark.parametrize("with_tim", [False, True])

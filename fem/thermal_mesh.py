@@ -148,6 +148,20 @@ def _domain_labels(mesh: AxisymmetricMesh) -> np.ndarray:
             labels[selected] = f"air_gap:{index}"
 
     remaining = labels == ""
+    bobbin = geometry.get("p_bobbin_corners", [])
+    if bobbin:
+        corners = np.asarray(bobbin, dtype=float)
+        r0, z0 = corners.min(axis=0)
+        r1, z1 = corners.max(axis=0)
+        selected = (
+            remaining & (regions == "air")
+            & (centroids[:, 0] >= r0) & (centroids[:, 0] <= r1)
+            & (centroids[:, 1] >= z0) & (centroids[:, 1] <= z1)
+        )
+        if not np.any(selected):
+            raise ValueError("bobbin geometry contains no electromagnetic mesh elements")
+        labels[selected] = "bobbin"
+        remaining = labels == ""
     labels[remaining & (regions == "air")] = "window"
     labels[remaining & (regions == "winding")] = "winding"
     if np.any(labels == ""):

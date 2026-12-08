@@ -332,6 +332,7 @@ def plot_thermal_scheme(
             raise ValueError(f"material mapping contains unknown domains: {sorted(unknown_domains)}")
         selected_materials.update(domain_materials)
     tim_domains = sorted(name for name in mesh.domains if name.startswith("tim:"))
+    overlay_domains = (["bobbin"] if "bobbin" in mesh.domains else []) + tim_domains
     missing_tim_materials = set(tim_domains) - set(selected_materials)
     if missing_tim_materials:
         raise ValueError(f"thermal materials are required for domains: {sorted(missing_tim_materials)}")
@@ -350,7 +351,7 @@ def plot_thermal_scheme(
 
     legend_handles = []
     colors = plt.get_cmap("tab20")
-    for index, domain in enumerate(tim_domains):
+    for index, domain in enumerate(overlay_domains):
         color = colors(index % 20)
         ax.add_collection(PolyCollection(
             scale * mesh.points[mesh.triangles[mesh.domains[domain]]],
@@ -362,11 +363,11 @@ def plot_thermal_scheme(
         legend_handles.append(Patch(
             facecolor=color,
             alpha=0.5,
-            label=f"{domain}: {selected_materials[domain]}",
+            label=f"{domain}: {selected_materials.get(domain, 'unassigned')}",
         ))
 
     for name, edges in mesh.interface_edges.items():
-        if any(domain.startswith("tim:") for domain in name.split("|")):
+        if any(domain == "bobbin" or domain.startswith("tim:") for domain in name.split("|")):
             ax.add_collection(LineCollection(
                 scale * mesh.points[edges], colors="#555555", linewidths=0.7, zorder=3,
             ))

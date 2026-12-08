@@ -277,6 +277,19 @@ class WindingSchemeLayout:
     def window_height_m(self) -> float:
         return 2.0 * self.core.window_half_height
 
+    def inner_bobbin(self) -> Region:
+        """Return the full-height inner-clearance bobbin as an air-equivalent region."""
+        r0 = self.core.window_inner_radius
+        r1 = r0 + self.insulation.c2w_left
+        if r1 <= r0:
+            raise ValueError("an inner bobbin requires positive inner core clearance")
+        z = self.core.window_half_height
+        return Region(
+            name="bobbin",
+            material="air",
+            corners=[[r0, -z], [r1, -z], [r1, z], [r0, z]],
+        )
+
     def air_gaps_from_positions(
         self,
         definitions: Sequence[Mapping[str, float]],

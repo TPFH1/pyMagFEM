@@ -55,6 +55,7 @@ class Geometry:
     shunts: list[Region] = field(default_factory=list)
     winding_window: Region | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    bobbin: Region | None = None
 
 
 @dataclass
@@ -366,6 +367,9 @@ class FEMModel:
             "p_ww": self.geometry.winding_window.corners,
             "p_shunt_corners": [shunt.corners for shunt in self.geometry.shunts],
             "shunt_names": [shunt.name for shunt in self.geometry.shunts],
+            "p_bobbin_corners": (
+                self.geometry.bobbin.corners if self.geometry.bobbin is not None else []
+            ),
             "p_air_gap_center": [g.center for g in gaps if g.center is not None],
             "widths_air_gap": [float((g.size or [0, 0])[0]) for g in gaps],
             "lengths_air_gap": [float((g.size or [0, 0])[1]) for g in gaps],
@@ -441,7 +445,8 @@ def normalize(source: str | Path | Mapping[str, Any] | FEMModel) -> FEMModel:
             key: value
             for key, value in g.items()
             if key not in {
-                "coordinate_system", "core", "air_gaps", "shunts", "winding_window", "window", "extra",
+                "coordinate_system", "core", "air_gaps", "shunts", "winding_window", "window",
+                "extra", "bobbin",
             }
         })
         geometry = Geometry(
@@ -454,6 +459,7 @@ def normalize(source: str | Path | Mapping[str, Any] | FEMModel) -> FEMModel:
             ],
             window,
             geometry_extra,
+            _region(g["bobbin"], "bobbin") if g.get("bobbin") is not None else None,
         )
         model = FEMModel(schema=str(data.get("schema", "pyMagBEM")), version=version, geometry=geometry)
         model.materials = [
@@ -579,6 +585,52 @@ def validate(model: FEMModel | Mapping[str, Any]) -> FEMModel:
             if radial_overlap > 1e-12 and axial_overlap > 1e-12:
                 raise ValueError("magnetic shunts must not overlap")
         shunt_bounds.append(bounds)
+    bobbin = model.geometry.bobbin
+    if bobbin is not None:
+        if bobbin.material != "air":
+            raise ValueError("bobbin must use air electromagnetic material")
+        if len(bobbin.corners) != 4 or any(len(point) != 2 for point in bobbin.corners):
+            raise ValueError("bobbin requires four rectangular corners")
+        coordinates = [(float(point[0]), float(point[1])) for point in bobbin.corners]
+        if not all(isfinite(value) for point in coordinates for value in point):
+            raise ValueError("bobbin corners must be finite")
+        r0, r1 = min(p[0] for p in coordinates), max(p[0] for p in coordinates)
+        z0, z1 = min(p[1] for p in coordinates), max(p[1] for p in coordinates)
+        if (
+            r0 >= r1 or z0 >= z1
+            or set(coordinates) != {(r0, z0), (r0, z1), (r1, z0), (r1, z1)}
+            or r0 < window_bounds[0] or r1 > window_bounds[1]
+            or z0 < window_bounds[2] or z1 > window_bounds[3]
+        ):
+            raise ValueError("bobbin must be a rectangle inside the winding window")
+        for sr0, sr1, sz0, sz1 in shunt_bounds:
+            if min(r1, sr1) - max(r0, sr0) > 1e-12 and min(z1, sz1) - max(z0, sz0) > 1e-12:
+                raise ValueError("bobbin must not overlap a magnetic shunt")
+        definitions = {conductor.name: conductor for conductor in model.conductors}
+        for winding in model.windings:
+            for turn in winding.turns:
+                name = turn.conductor or winding.conductor
+                if name not in definitions:
+                    raise ValueError(f"unknown conductor {name!r} in bobbin overlap check")
+                conductor = definitions[name]
+                r, z = turn.center
+                if conductor.shape == "round":
+                    if conductor.radius is None:
+                        raise ValueError(f"conductor {name!r} requires a radius")
+                    dr = max(r0 - r, 0.0, r - r1)
+                    dz = max(z0 - z, 0.0, z - z1)
+                    overlap = (dr * dr + dz * dz) ** 0.5 < conductor.radius - 1e-12
+                elif conductor.shape == "rectangular":
+                    if conductor.width is None or conductor.height is None:
+                        raise ValueError(f"conductor {name!r} requires width and height")
+                    overlap = (
+                        min(r1, r + conductor.width / 2) - max(r0, r - conductor.width / 2) > 1e-12
+                        and min(z1, z + conductor.height / 2) - max(z0, z - conductor.height / 2) > 1e-12
+                    )
+                else:
+                    raise ValueError(f"unsupported conductor shape: {conductor.shape}")
+                if overlap:
+                    raise ValueError(f"bobbin overlaps conductor in winding {winding.name!r}")
     if not model.conductors and model.windings:
         raise ValueError("at least one conductor is required for windings")
     circuit_names = {c.name for c in model.circuits}

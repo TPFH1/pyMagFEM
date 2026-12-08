@@ -74,6 +74,7 @@ class ThermalResult:
     mesh: ThermalMesh
     temperature_c: np.ndarray
     element_temperature_c: np.ndarray
+    heat_flux_density_w_per_m2: np.ndarray
     domain_temperatures: dict[str, DomainTemperature]
     boundary_heat_flow_w: dict[str, float]
     heat_input_by_domain_w: dict[str, float]
@@ -140,12 +141,44 @@ class ThermalResult:
         ax.set_aspect("equal")
         return ax
 
+    def plot_heat_flux_density(self, *, ax=None, show_tim: bool = True, length_unit: str = "m"):
+        """Plot element heat-flux magnitude in W/m² with direction arrows."""
+        import matplotlib.pyplot as plt
+        import matplotlib.tri as mtri
 
-def _assemble_stiffness(
-    mesh: ThermalMesh,
-    conductivity: Mapping[str, ThermalMaterial],
-    domain_materials: Mapping[str, str],
-) -> coo_matrix:
+        from .plot import _length_scale
+
+        if ax is None:
+            _, ax = plt.subplots()
+        scale, unit = _length_scale(length_unit)
+        triangulation = mtri.Triangulation(
+            scale * self.mesh.points[:, 0], scale * self.mesh.points[:, 1], self.mesh.triangles,
+        )
+        visible = np.ones(len(self.mesh.triangles), dtype=bool)
+        if not show_tim:
+            visible = np.asarray([
+                not str(domain).startswith("tim:") for domain in self.mesh.element_domains
+            ])
+            triangulation.set_mask(~visible)
+        magnitude = np.linalg.norm(self.heat_flux_density_w_per_m2, axis=1)
+        plot = ax.tripcolor(triangulation, facecolors=magnitude, shading="flat")
+        ax.figure.colorbar(plot, ax=ax, label="Heat-flux density [W/m²]")
+        indices = np.flatnonzero(visible & (magnitude > 0))
+        if len(indices):
+            indices = indices[np.linspace(0, len(indices) - 1, min(len(indices), 200), dtype=int)]
+            centroids = self.mesh.points[self.mesh.triangles[indices]].mean(axis=1) * scale
+            directions = self.heat_flux_density_w_per_m2[indices] / magnitude[indices, None]
+            ax.quiver(
+                centroids[:, 0], centroids[:, 1], directions[:, 0], directions[:, 1],
+                angles="xy", pivot="mid",
+            )
+        ax.set_xlabel(f"Radius r [{unit}]")
+        ax.set_ylabel(f"Axial position z [{unit}]")
+        ax.set_aspect("equal")
+        return ax
+
+
+def _triangle_gradients(mesh: ThermalMesh) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     xy = mesh.points[mesh.triangles]
     r = xy[:, :, 0]
     z = xy[:, :, 1]
@@ -160,6 +193,16 @@ def _assemble_stiffness(
     c = np.column_stack((r[:, 2] - r[:, 1], r[:, 0] - r[:, 2], r[:, 1] - r[:, 0]))
     b /= twice_area[:, None]
     c /= twice_area[:, None]
+    return area, b, c
+
+
+def _assemble_stiffness(
+    mesh: ThermalMesh,
+    conductivity: Mapping[str, ThermalMaterial],
+    domain_materials: Mapping[str, str],
+) -> coo_matrix:
+    area, b, c = _triangle_gradients(mesh)
+    r = mesh.points[mesh.triangles, 0]
     kr = np.empty(len(mesh.triangles), dtype=float)
     kz = np.empty(len(mesh.triangles), dtype=float)
     for domain, elements in mesh.domains.items():
@@ -380,10 +423,21 @@ def solve_thermal(
         abs(total_heat), np.finfo(float).tiny,
     )
     element_temperature = temperature_c[mesh.triangles].mean(axis=1)
+    _, b, c = _triangle_gradients(mesh)
+    nodal_temperatures = temperature_c[mesh.triangles]
+    heat_flux = np.column_stack((
+        -np.sum(b * nodal_temperatures, axis=1),
+        -np.sum(c * nodal_temperatures, axis=1),
+    ))
+    for domain, elements in mesh.domains.items():
+        material = materials[selected_materials[domain]]
+        heat_flux[elements, 0] *= material.k_r_w_per_m_k
+        heat_flux[elements, 1] *= material.k_z
     return ThermalResult(
         mesh=mesh,
         temperature_c=temperature_c,
         element_temperature_c=element_temperature,
+        heat_flux_density_w_per_m2=heat_flux,
         domain_temperatures=_domain_statistics(mesh, temperature_c, element_temperature),
         boundary_heat_flow_w=boundary_heat_flow,
         heat_input_by_domain_w=heat_by_domain,

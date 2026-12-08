@@ -12,7 +12,7 @@ from typing import Any
 
 import numpy as np
 
-from model import FEMModel, load
+from model import FEMModel, load, validate
 
 
 @dataclass
@@ -275,6 +275,10 @@ def _build_pygmsh(
                     shunt[3] - shunt[2],
                 )
             )
+        bobbin_surfaces = []
+        if g.get("p_bobbin_corners"):
+            r0, r1, z0, z1 = _bounds(g["p_bobbin_corners"])
+            bobbin_surfaces.append(geom.add_rectangle([r0, z0, 0.0], r1 - r0, z1 - z0))
         shapes, widths, heights, radii = _conductor_dimensions(g)
         windings = []
         for c, shape, width, height, radius in zip(
@@ -294,7 +298,7 @@ def _build_pygmsh(
         # source surface and leaves one non-overlapping OCC surface per region.
         geom.boolean_fragments(
             outer_surface,
-            [window_surface, *gap_surfaces, *shunt_surfaces, *windings],
+            [window_surface, *gap_surfaces, *shunt_surfaces, *bobbin_surfaces, *windings],
         )
         if conductor_size is not None and conductor_size <= 0:
             raise ValueError("conductor_size must be positive")
@@ -527,6 +531,10 @@ def build_mesh(
         not np.isfinite(conductor_max_growth) or conductor_max_growth < 1.0
     ):
         raise ValueError("conductor_max_growth must be finite and at least 1")
+    if model.geometry.bobbin is not None:
+        if model._legacy:
+            raise ValueError("bobbin is not supported on a legacy flat geometry model")
+        validate(model)
     g = _geometry_data(model)
     g["materials"] = model.materials
     outer = _bounds(g["p_outer"])

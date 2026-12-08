@@ -1,460 +1,405 @@
 # pyMagFEM
 
-A compact Python toolkit for 2-D axisymmetric electromagnetic finite-element
-analysis.
-
-## Overview
-
-`pyMagFEM` models rotationally symmetric magnetic devices such as inductors,
-transformers, and magnetic cores. It provides a consistent workflow from
-parameterized geometry and materials to meshing, field solution, and physical
-quantities such as flux density, energy, inductance, and winding losses.
-
-Supported analyses include:
-
-- magnetostatic and frequency-domain field problems;
-- voltage-driven and current-driven windings;
-- nonlinear and complex magnetic materials;
-- copper, eddy-current, and Litz-wire loss calculations;
-- mesh and field visualization.
-
-The formulation uses the azimuthal vector potential in an axisymmetric weak
-form. Geometry is meshed with Gmsh through `pygmsh`, while numerical assembly
-uses NumPy and SciPy.
+pyMagFEM is a Python toolkit for 2-D axisymmetric electromagnetic
+finite-element analysis of inductors and transformers. It supports
+magnetostatic and frequency-domain solves, current and voltage excitation,
+complex and nonlinear core materials, solid and Litz conductors, loss
+calculation, and visualization. Geometry is meshed with Gmsh through pygmsh;
+assembly uses NumPy and SciPy.
 
 ## Installation
 
-Python 3.10 or newer is required.
+Python 3.10 or newer is required. From the repository root:
 
 ```bash
 python -m pip install -e .
+python -m pip install -e ".[dev]"  # notebooks, plotting and tests
 ```
 
-Install the notebook, test, and development tools with:
+The N49 notebook and the measured-material example below require the fitted
+`materialdatabase.Data` API (materialdatabase 0.4.0 or newer). PyPI releases
+through 0.3.0 do not provide this API. Install an editable local clone of
+[upb-lea/materialdatabase](https://github.com/upb-lea/materialdatabase), for
+example a sibling checkout, into the same environment:
 
 ```bash
-python -m pip install -e ".[dev]"
+python -m pip install -e ../materialdatabase
 ```
+
+Restart running notebook kernels after installation.
 
 ## Quick start
 
-Import the solver and model APIs through the public package namespace:
+This complete example creates a gapped inductor and solves a current-driven
+operating point. Lengths are in metres, frequency in hertz, and current
+phasors use peak amplitudes.
 
 ```python
-import pymagfem
+import numpy as np
 from pymagfem import fem, model
-```
 
-The existing top-level `fem` and `model` imports remain supported.
-After updating an existing editable installation, rerun
-`python -m pip install -e .` and restart any running notebook kernels.
-
-### Equal-Current Parallel Windings
-
-Use a high-level winding scheme to arrange sections, then let the wrapper
-derive chamber and physical window dimensions from the winding envelope:
-
-```python
+current_a = 4.5
+conductor = model.RoundConductor("copper_wire", radius=0.0013, material="copper")
+primary = model.WindingDefinition(
+    "primary", conductor, turns=14, circuit="primary", current=current_a
+)
 insulation = model.InsulationSpec(
-	c2w_left=core_clearance_m,
-	c2w_right=outer_clearance_m,
-	c2w_top=core_clearance_m,
-	c2w_bottom=core_clearance_m,
+    c2w_left=0.003, c2w_right=0.00235,
+    c2w_top=0.0073, c2w_bottom=0.001, w2w=0.0005,
 )
-primary = model.WindingDefinition("primary", primary_conductor, turns=8)
-secondary = model.WindingDefinition("secondary", secondary_conductor, turns=2)
-windings = (primary, secondary)
-
 layout = model.RadialStack(
-	sections=(
-		model.WindingSection(
-			"primary", conductor_count=8, parallel_paths=1, layers=1,
-			h_loc=model.Align.Left, v_loc=model.Align.Center,
-		),
-		model.WindingSection(
-			"secondary", conductor_count=8, parallel_paths=4, layers=1,
-			h_loc=model.Align.Right, v_loc=model.Align.Center,
-		),
-	),
-	split_ins=interwinding_insulation_m,
-).layout(
-	core_area=core_area_m2,
-	windings=windings,
-	insulation=insulation,
+    sections=(model.WindingSection(
+        "primary", conductor_count=14, parallel_paths=1, layers=2,
+    ),),
+    split_ins=0.0005,
+).layout(core_area=np.pi * 0.00745**2, windings=(primary,), insulation=insulation)
+component = layout.build_model(
+    air_gaps=(model.AirGapSpec(
+        "center_gap", center_r=0.00745 / 2, center_z=0.0,
+        radial_width=0.00745, axial_length=0.0005,
+    ),),
 )
-print(layout.window_outer_radius_m, layout.window_height_m)
-component = layout.build_model()
-fem.plot_winding_scheme(component)
+component.materials = [
+    model.Material("core", relative_permeability=1500.0, permeability_loss_angle_deg=5.0),
+    model.Material("air"),
+    model.Material("copper", conductivity=fem.COPPER_CONDUCTIVITY_AT_20C_S_PER_M),
+]
+component.excitation.frequency = 500_000.0
+component.excitation.circuits = {"primary": current_a}
+
+simulation = fem.FrequencyDomainSimulation(component)
+mesh = simulation.create_mesh(
+    max_size=0.001, conductor_geometry_size=0.00025,
+    conductor_size=0.00025, conductor_max_growth=1.25,
+)
+result = simulation.solve()
+print(result.winding_terminal_voltages())
+print(result.loss_summary())  # W
 ```
 
-For an axial scheme, supply sections in top-to-bottom order to
-`model.AxialStack`; for example, primary then secondary places the primary
-above the secondary. Either wrapper supports repeated winding sections, such
-as primary / secondary / primary. `WindingSection.layers` is the radial
-winding-layer count within that section, not the number of chambers or the
-number of parallel paths. The wrappers return both usable chamber dimensions
-and physical window dimensions; core-to-winding clearances are included when
-the physical window is sized.
-Child-chamber containment allows an absolute tolerance of `1e-12` m for
-floating-point roundoff; larger excursions beyond the parent remain errors.
+The existing top-level `fem` and `model` imports also remain supported. For
+complete, runnable workflows, start Jupyter from the repository root with
+`python -m jupyter lab`:
 
-Electrical turn counts are defined once by `WindingDefinition` and apportioned
-across its sections. Each section specifies an integer `conductor_count` (the
-physical conductor bundles in that chamber), `parallel_paths`, and `layers`.
-Section conductor counts for one winding must sum to its electrical turns times
-its path count, and path counts must agree across sections. The compiler
-distributes path membership across sections so every path has the declared
-series-turn count.
+- [Minimal inductor](notebooks/example_inductor_minimal.ipynb): geometry,
+  meshing, solving, reports, and plots.
+- [Inductor](notebooks/example_inductor.ipynb): N49 or custom linear core,
+  comparing current- and voltage-driven operation.
+- [Transformer](notebooks/example_transformer.ipynb): two-winding analysis.
 
-Paths share current equally at the terminals. Two series turns with four paths
-create eight physical bundles, each carrying one quarter of the terminal
-current.
+## Geometry and windings
 
-This assumes perfect equal sharing, not an electrical network solution for
-unequal branch currents or circulating currents. Physical bundle placements
-must be divisible by the parallel-path count.
+`RadialStack` orders winding sections inside-to-outside; `AxialStack` orders
+them top-to-bottom. Each `WindingDefinition.turns` is the electrical series
+turn count **per path**. Each `WindingSection.conductor_count` is the integer
+number of physical conductor bundles in that section; `layers` is the number
+of radial layers in the section. For a winding with `P` parallel paths, all
+sections must use the same `parallel_paths`, and their conductor counts must
+sum to `turns * P`. Repeated sections of a winding are supported, and
+individual sections need not be divisible by `P`.
 
-### Window Stacks and Magnetic Shunts
+The compiler assigns physical bundles round-robin across paths in section
+order. Paths carry equal terminal-current fractions; this is not a branch
+network or an unequal-current/circulating-current solution. For example, two
+series turns and four paths require eight bundles, each carrying one quarter
+of the terminal current.
 
-Use `WindowStack` when winding sections and magnetic shunts need a shared,
-ordered placement. The stack scheme selects axial top-to-bottom or radial
-inside-to-outside order. Each item's optional `spacing_after_m` sets its gap
-to the next item. When two windings are adjacent and no gap is supplied, the
-corresponding `InsulationSpec.w2w_matrix` value is used; an explicit
-winding-to-winding gap must be at least that value. Gaps next to a shunt must
-be supplied explicitly. When a shunt separates two winding sections, the
-shunt height plus all intervening spacings must meet the corresponding
-winding-to-winding minimum.
+`InsulationSpec` accepts either scalar `w2w` or a symmetric `w2w_matrix` in
+metres, ordered by winding definition. Matrix diagonal values specify
+same-winding spacing; `WindingDefinition.turn_insulation` can override it.
+`h_loc`, `v_loc`, and `layers` control placement inside each section. The
+layout provides the resulting chamber and physical window dimensions.
 
-Magnetic shunts are supported only in axial stacks. Their radial clearances
-are measured from the inner and outer core boundaries; zero clearance means
-the shunt shares that boundary with the core. Stack order determines the
-shunt's vertical position, and its material defaults to the main core's
-material.
-
-All ferrite retains the solver material tag `core`. After solving,
-`result.core_losses()` integrates all ferrite as before;
-`result.core_losses(domain="main_core")` excludes shunts, and
-`result.core_losses(domain="shunt:magnetic_shunt_1")` selects the named shunt.
-Each returns `(magnetic_w, electrical_w, total_w)`. These selections only
-change loss integration, not the geometry, material, or field solution.
-`result.mesh.core_domains()` exposes the corresponding disjoint element indices.
-Losses from different operating points must be selected by domain before summing;
-in particular, a magnetizing-only solve does not capture loaded shunt leakage.
+Use `WindowStack` for ordered winding sections and magnetic shunts:
 
 ```python
-window_stack = model.WindowStack(
+stack = model.WindowStack(
     scheme="axial_top_to_bottom",
     items=(
         model.WindowStackItem(
-            model.WindingSection(
-                "primary", conductor_count=primary_turns, parallel_paths=1,
-                layers=1,
-            ),
-            spacing_after_m=primary_to_shunt_spacing_m,
+            model.WindingSection("primary", conductor_count=primary_turns, layers=1),
+            spacing_after_m=primary_to_shunt_m,
         ),
         model.WindowStackItem(
             model.MagneticShunt(
-                name="magnetic_shunt_1",
-                inner_core_clearance_m=inner_shunt_clearance_m,
-                outer_core_clearance_m=outer_shunt_clearance_m,
-                height_m=shunt_height_m,
+                name="shunt_1", height_m=shunt_height_m,
+                inner_core_clearance_m=inner_clearance_m,
+                outer_core_clearance_m=outer_clearance_m,
             ),
-            spacing_after_m=shunt_to_secondary_spacing_m,
+            spacing_after_m=shunt_to_secondary_m,
         ),
         model.WindowStackItem(
-            model.WindingSection(
-                "secondary", conductor_count=secondary_turns, parallel_paths=1,
-                layers=1,
-            ),
+            model.WindingSection("secondary", conductor_count=secondary_turns, layers=1),
         ),
     ),
 )
-layout = window_stack.layout(
-    core_area=core_area_m2,
-    windings=windings,
-    insulation=insulation,
-)
+layout = stack.layout(core_area=core_area_m2, windings=windings, insulation=insulation)
 component = layout.build_model()
 ```
 
-Litz wires use the existing `fem.litz` Meeker model. Specify `construction="litz"`,
-`strands`, and the bare `strand_diameter` on a `RoundConductor`. The high-level
-simulation derives each wire's fill factor from its strand and envelope areas.
-Alternatively, `RoundConductor.litz(name, ...)` takes any three of `bundle_diameter`,
-`fill_factor`, `strands`, and `strand_diameter` (the fourth must stay `None`) and
-calculates the remaining one. A calculated strand count is rounded to an integer, so
-the resulting `fill_factor` can differ slightly from the requested one.
-`result.winding_losses()` returns winding-level transport/skin and proximity
-losses, summing every physical bundle; `result.report()` uses the same losses.
+Shunts are supported in axial stacks. Gaps adjacent to a shunt must be explicit;
+adjacent winding gaps can default to the corresponding winding insulation.
+The shunt defaults to the main core material. Direct chamber construction is
+also available through `initial_chamber`, `split_chamber`, and
+`build_chambered_model` for less regular layouts.
 
-### Inductance Matrix
+For Litz, use `RoundConductor` with `construction="litz"`, `strands`, and the
+bare `strand_diameter`, or use `RoundConductor.litz(...)` to calculate one of
+bundle diameter, fill factor, strand count, and strand diameter from the other
+three. A calculated strand count is rounded to an integer. Strands are
+homogenized, not individually meshed. `winding_losses()` sums losses for all
+physical bundles; do not divide again by the path count. The older
+`winding_copper_losses()` result method is solid-only and rejects Litz.
+`fem.analytical_dc_winding_resistances(component)` estimates terminal DC
+resistance for windings with Litz strand data.
 
-For a constructed component, extract the complex inductance matrix in henries
-using one open-circuit excitation per winding:
+## Meshing and simulation
+
+`simulation.create_mesh()` and `fem.build_mesh()` accept `max_size`,
+`conductor_geometry_size`, `conductor_size`, `conductor_max_growth`, and
+`physics_adaptive`. Sizes are target lengths in metres, not strict limits on
+triangle edges. `conductor_geometry_size` refines conductor boundaries;
+`conductor_size` controls solid-conductor skin-depth refinement.
+`conductor_max_growth` limits conductor-interior target sizes relative to the
+boundary target without refining the core or air. It must be at least 1;
+`None` leaves the default grading.
+
+`simulation.solve()` uses the component's frequency and circuit-current
+phasors. `simulation.solve_voltage(voltage_v, winding="primary")` iteratively
+adjusts one winding's current to reach the terminal voltage phasor and reuses
+the mesh. Both accept `nonlinear_materials`; `solve()` also accepts
+`nonlinear_tolerance`. Voltage solving preserves the other circuit currents.
+
+For independent current-driven operating points on an existing mesh:
 
 ```python
-matrix_h = fem.inductance_matrix(component)
-```
-
-Rows are linked windings and columns are driven windings, in model winding
-order by default. The model's frequency and materials are preserved, and all
-cases share a mesh. Windings must have distinct circuits. To reuse an existing
-mesh and retain the solved fields:
-
-```python
-matrix_h, cases = fem.inductance_matrix(
-	component,
-	mesh=mesh,
-	winding_order=["primary", "secondary"],
-	test_current=1.0,
-	return_results=True,
+result = fem.solve_operating_point(
+    component, mesh=mesh, frequency_hz=frequency_hz, currents=terminal_phasors,
 )
-primary_driven_result = cases["primary"]
 ```
 
-Field plots accept an explicit colour scale on both the result method and
-the low-level plotting function:
+This copies the model rather than changing the identification inputs; omitted
+circuits have zero current. The lower-level `fem.solve_axisymmetric` provides
+magnetostatic field solves. `model.load` and `fem.mesh_from_json` load
+serialized models for lower-level workflows.
+
+## Steady thermal conduction
+
+The thermal solver consumes element loss densities in W/m^3 and solves
+steady, axisymmetric conduction only. It does not model convection, radiation,
+or temperature-dependent properties. Material conductivities and boundary
+conditions are explicit; no thermal defaults are applied.
+
+The electromagnetic mesh is unchanged. `build_thermal_mesh()` retains its
+original element order, then optionally adds thermal-only interface layers
+outside the top, right, and bottom core boundaries. `CornerTIMSpec` adds the
+top-right or bottom-right domain; an omitted corner thickness inherits the
+corresponding side thickness. Each active layer has a material name and at
+least one element through its thickness.
 
 ```python
-result.plot_physical_field(fem.PhysicalField.J, color_scale="linear")
-result.plot_physical_field(fem.PhysicalField.J, color_scale="log")
-```
-
-The default is `"linear"`. Logarithmic scaling applies to field colours and
-the colourbar, not the spatial axes. It masks non-positive values and requires
-at least one positive value.
-
-Permeability plots show core elements only. `PhysicalField.MU` defaults to
-the local magnitude `|B| / (mu0 * |H|)`. `MU_REAL` and `MU_IMAG` show the
-real and signed imaginary parts of relative permeability, using the nonlinear
-material evaluated at local flux-density magnitude in tesla when supplied.
-Otherwise they use the mesh core material, including its permeability loss
-angle. An explicit `relative_permeability_model` overrides the material model.
-The convention is `mu_r = mu_r_real - j * mu_r_loss`, so lossy materials have
-negative `MU_IMAG` values; use the default linear colour scale for that field.
-
-To inspect the exact nonlinear material model before solving, use
-`fig = fem.plot_nonlinear_core_material(material, material_name="DMR96A")`.
-The figure shows the real, negative imaginary, and magnitude curves above
-magnetic loss density. It defaults to 0–2 T; set `b_max_t` to change the range.
-The caller can display the figure or save it with `fig.savefig(...)`.
-
-All three loss plots use the same elementwise decomposition for linear and
-nonlinear cores, solid conductors, and Litz bundles:
-
-```python
-result.plot_physical_field(fem.PhysicalField.LOSS_DENSITY)
-result.plot_physical_field(fem.PhysicalField.MAG_LOSS_DENSITY)
-result.plot_physical_field(fem.PhysicalField.ELECTRIC_LOSS_DENSITY)
-densities = result.loss_densities()  # electrical, magnetic, total arrays in W/m^3
-```
-
-Electrical density includes core conduction/dielectric loss, solid Joule loss,
-and Litz transport/skin loss using effective bundle resistivity. Magnetic
-density includes core magnetic loss and Litz proximity loss. Their sum is the
-total density; lossless air and solid-conductor magnetic losses are zero.
-Integrated core, winding, and report losses use these same densities with
-axisymmetric `2*pi*r` volume weights. Linear core loss angles are applied once,
-and dielectric losses are included even when DC core conductivity is zero.
-
-The solver resolves conductivity from each conductor's assigned material and
-retains effective Litz properties on its result. `FrequencyDomainResult.from_solution`
-derives these properties from the model and frequency; pass `litz_properties`
-and `conductor_conductivities` when wrapping a solution with explicitly overridden
-properties. These mappings are also accepted by low-level frequency and voltage
-solves. Nonlinear core conductivity takes precedence over static core data in
-both the solve and loss calculation.
-Impressed-current and DC field-only solves still allow zero bulk conductivity
-when no conductive constraint or voltage reconstruction requires it.
-
-`result.winding_losses()` is the model-aware solid/Litz API.
-`result.winding_copper_losses()` is solid-only and rejects Litz results.
-The low-level `copper_loss`, `winding_copper_losses`, and `electric_loss_density`
-helpers are solid-only; bare copper conductivity is still the correct input
-when deriving effective Litz properties or DC resistance from actual copper area.
-
-The repository includes executable examples in [`notebooks/`](notebooks/).
-Start Jupyter from the repository root:
-
-```bash
-python -m jupyter lab
-```
-
-The minimal inductor example is a good starting point:
-[`notebooks/example_inductor_minimal.ipynb`](notebooks/example_inductor_minimal.ipynb).
-[`notebooks/example_inductor.ipynb`](notebooks/example_inductor.ipynb) demonstrates
-the high-level inductor factory, compares current-fed and voltage-fed results,
-and lets you select N49 or a custom linear core. The transformer workflow is shown in
-[`notebooks/example_transformer.ipynb`](notebooks/example_transformer.ipynb).
-
-## Model and solver structure
-
-The consumer-facing workflow is the high-level model factory and simulation
-facade described below. Internally, models are represented by validated,
-versioned dataclasses in [`model/schema.py`](model/schema.py); these schema
-objects and low-level constructors are implementation structures, not the
-preferred application interface. The internal model separates geometry,
-regions, materials, conductors, windings, circuits, excitation, mesh, solver,
-and output settings.
-
-The main packages are:
-
-- [`model/`](model/): model schema, validation, normalization, and geometry constructors;
-- [`fem/preprocess.py`](fem/preprocess.py): geometry conversion and Gmsh meshing;
-- [`fem/solver.py`](fem/solver.py): axisymmetric FEM assembly and solution;
-- [`fem/frequency_solver.py`](fem/frequency_solver.py): complex frequency-domain analysis;
-- [`fem/nonlinear_solver.py`](fem/nonlinear_solver.py): field-dependent material analysis;
-- [`fem/postprocess.py`](fem/postprocess.py): field, energy, flux-linkage, and loss quantities;
-- [`fem/plot.py`](fem/plot.py): mesh and field visualization.
-
-### Advanced Magnetostatic Solve
-
-For static analyses, the lower-level solver accepts a mesh and current-density
-map. This is an advanced path; frequency-domain application workflows should
-prefer `fem.FrequencyDomainSimulation`.
-
-```python
-component = model.load(model_data)
-mesh = fem.build_mesh(component, max_size=mesh_size_m)
-a_phi = fem.solve_axisymmetric(
-	mesh,
-	relative_permeability={"core": core_relative_permeability},
-	current_density={"winding": current_density_a_per_m2},
+thermal_mesh = fem.build_thermal_mesh(
+    mesh,
+    bottom=fem.SideTIMSpec(
+        thickness_m=bottom_tim_thickness_m,
+        material="bottom_tim",
+        n_layers=2,
+    ),
 )
-flux_density = fem.magnetic_flux_density(mesh, a_phi)
+heat = fem.HeatSource(thermal_mesh)
+heat.add_loss_densities(result.loss_densities())
+
+# Assign every thermal domain to a named material. Replace these mappings and
+# conductivity values with the selected design's thermal data.
+domain_materials = {
+    domain: (
+        "ferrite" if domain == "main_core" or domain.startswith("shunt:")
+        else "copper" if domain.startswith("conductor_")
+        else "bottom_tim" if domain.startswith("tim:")
+        else "potting"
+    )
+    for domain in thermal_mesh.domains
+}
+boundary_conditions = {
+    "top": fem.FixedTemperature(60.0),
+    "right": fem.Inulated(),
+    "tim:bottom": fem.FixedTemperature(25.0),
+}
+thermal = fem.solve_thermal(
+    thermal_mesh,
+    materials={
+        "ferrite": fem.ThermalMaterial(k_r_w_per_m_k=5.0),
+        "copper": fem.ThermalMaterial(k_r_w_per_m_k=390.0),
+        "potting": fem.ThermalMaterial(k_r_w_per_m_k=7.0),
+        "bottom_tim": fem.ThermalMaterial(k_r_w_per_m_k=3.0),
+    },
+    domain_materials=domain_materials,
+    heat_source=heat,
+    boundary_conditions=boundary_conditions,
+)
+print(thermal.domain_temperatures)
+print(thermal.energy_balance_residual_w)
 ```
+
+`HeatSource` supports uniform domain losses, per-element densities, selected
+loss-density components, and a spatial shape normalized to a target power.
+Additions combine by default. Electromagnetic loss arrays are accepted without
+interpolation because the original electromagnetic elements are a prefix of
+the thermal mesh. Sweeps and multi-solve loss accounting can add contributions
+from their own result arrays independently.
+
+Boundary conditions are explicit for every exposed non-axis boundary:
+`FixedTemperature` or `Insulated`. The axis at `r=0` is always insulated by
+symmetry. The solver rejects incompatible fixed temperatures at shared corner
+nodes unless `boundary_precedence` is supplied. Results include nodal and
+element temperatures, per-domain statistics, boundary heat flows, and an
+energy-balance residual; `plot_temperature(show_tim=False)` hides the interface
+layers for a core/window view, and `report()` returns a JSON-serializable
+summary.
+
+To compare the component and its cooling setup with the temperature field, use
+the thermal mesh and the same boundary conditions and material mapping passed
+to the solve:
+
+```python
+import matplotlib.pyplot as plt
+
+fig, axes = plt.subplots(1, 2, figsize=(12, 5), layout="constrained")
+fem.plot_thermal_scheme(
+    component, thermal_mesh, boundary_conditions=boundary_conditions,
+    domain_materials=domain_materials, ax=axes[0], show_mm_grid=True,
+)
+thermal.plot_temperature(ax=axes[1], length_unit="mm")
+```
+
+The scheme includes winding labels, thermal interface domains and material
+names, exposed boundary conditions, and axis symmetry. `plot_temperature()`
+defaults to metres; both plots accept `"m"` or `"mm"`.
+
+Thermal data can also be stored with the versioned model schema. Set
+`Material.thermal` to `model.ThermalProperties(k_r_w_per_m_k=..., ...)` and
+`FEMModel.thermal` to `model.ThermalSettings`. Settings store interface
+specifications, domain-to-material names, boundary conditions (types
+`"fixed_temperature"` or `"insulated"`), and corner precedence. Use
+`build_thermal_mesh(mesh, settings=component.thermal)`,
+`fem.thermal_materials_from_model(component)`, and
+`solve_thermal(..., settings=component.thermal)` to apply them. Models without
+thermal fields continue to load with no thermal assumptions.
+
+The thermal interpretation assumes full axisymmetry. A non-axisymmetric core
+feature, such as an E-core outer leg, is represented as a complete ring; this
+changes its cooling area and heat spreading. Temperature feedback into material
+properties, convection, radiation, segmented boundaries, and transient
+conduction are not implemented.
+
+## Results, plots, and reports
+
+`FrequencyDomainResult` provides `magnetic_flux_density()`,
+`magnetic_field_intensity()`, `winding_flux_linkages()`, `winding_losses()`,
+`core_losses()`, `loss_densities()`, and `loss_summary()`. Core losses return
+magnetic, electrical, and total watts. `core_losses(domain="main_core")`
+excludes shunts, while `domain="shunt:shunt_1"` selects a named shunt; the
+default `"all"` includes all ferrite. These options change integration, not
+the field solution.
+
+`winding_voltages()` returns per-conductor source voltages including resistive
+and induced contributions; `winding_terminal_voltages()` combines them by
+winding using the ideal current fractions. It does not solve per-branch
+voltage mismatch. `winding_complex_powers()` returns absorbed complex powers
+using peak phasors.
+
+```python
+report = result.report()
+report.print()
+report.write_json("result.json")
+report_data = report.to_dict()
+volumes = model.physical_volume_summary(component)
+print(volumes.core_material_volume_m3, volumes.copper_volume_by_winding_m3)
+```
+
+The volume calculation includes shunts and subtracts air gaps. Copper volume
+counts conductors whose material is named `"copper"`, using actual physical
+placements and, for Litz, strand copper area. Reports include model, mesh,
+excitation, field and loss results.
+
+Plot a mesh with `fem.plot_mesh(mesh)` and a winding layout with
+`fem.plot_winding_scheme(component)`. For solved fields:
+
+```python
+result.plot_physical_field(fem.PhysicalField.B)
+result.plot_physical_field(fem.PhysicalField.LOSS_DENSITY, color_scale="log")
+```
+
+Available fields include `B`, `H`, `J`, `E`, `MU`, `MU_REAL`, `MU_IMAG`,
+`LOSS_DENSITY`, `MAG_LOSS_DENSITY`, and `ELECTRIC_LOSS_DENSITY`.
+Log colour scaling masks non-positive values and requires a positive value;
+spatial axes remain linear. `MU_REAL` and `MU_IMAG` display relative
+permeability in core elements. Lossy permeability uses
+`mu_r = mu_r_real - j * mu_r_loss`, so use linear colours for negative
+`MU_IMAG`. Loss densities are in W/m³ and use the same solid/Litz and
+linear/nonlinear core decomposition as integrated losses.
 
 ## Materials
 
-`pymagfem.fem` exports reference copper properties: `COPPER_CONDUCTIVITY_AT_20C_S_PER_M`,
-`COPPER_REFERENCE_TEMPERATURE_C`, and `COPPER_TEMPERATURE_COEFFICIENT_PER_C`.
-`fem.copper_conductivity_at_temperature_s_per_m(temperature_c)` applies those
-defaults using a linear temperature coefficient. Override the keyword-only
-reference parameters when measured material data is available. Solvers do not
-automatically apply the copper temperature correction; callers select and
-assign the resulting conductivity to their material model.
+`fem.copper_conductivity_at_temperature_s_per_m(temperature_c)` computes
+copper conductivity using the supplied temperature in °C and configurable
+reference properties. Assign the result to the conductor's material;
+solvers do not apply this correction automatically.
+
+Material permeability is relative; the solver converts it to absolute
+permeability using `mu = mu0 * mu_r`. To use fitted materialdatabase data:
 
 ```python
-copper_conductivity_s_per_m = fem.copper_conductivity_at_temperature_s_per_m(140.0)
+import materialdatabase as mdb
+
+material_data = mdb.Data()
+permeability = material_data.get_complex_permeability(
+    material=mdb.Material.N49,
+    data_source=mdb.DataSource.LEA_MTB,
+    pv_fit_function=mdb.FitFunction.enhancedSteinmetz,
+)
+permittivity = material_data.get_complex_permittivity(
+    material=mdb.Material.N49, data_source=mdb.DataSource.LEA_MTB,
+)
+core = fem.material_from_materialdatabase(
+    permeability, permittivity, frequency=frequency_hz, temperature=core_temperature_c,
+)
+result = simulation.solve(nonlinear_materials={"core": core})
+fig = fem.plot_nonlinear_core_material(core, material_name="N49")
 ```
 
-Material APIs use relative permeability. Internal calculations convert it to
-absolute permeability in H/m using
-$\mu=\mu_0\mu_r$. Nonlinear material adapters expose both relative and absolute
-permeability consistently.
+The adapter expects fitted permeability and permittivity objects exposing
+`fit_real_and_imaginary_part_at_f_and_T`. Passing `None` for permittivity
+sets nonlinear core conductivity to zero rather than falling back to the
+static core material, omitting dielectric losses. A nonlinear core's
+permeability and conductivity take precedence over static core properties.
+
+## Transformer identification
+
+`fem.inductance_matrix(component, mesh=mesh)` returns a complex matrix in H:
+rows are linked windings and columns are driven windings, in model order.
+It performs linear frequency-domain identification with distinct circuits,
+not incremental nonlinear inductance identification. `winding_order`,
+`test_current`, and `return_results=True` customize the cases; all cases
+reuse the mesh and the input model is not mutated.
+
+For a two-winding matrix, `fem.transformer_equivalent(matrix_h)` extracts an
+inductive T-equivalent from its real part. The default `"balanced_leakage"`
+uses `sqrt(L11/L22)` as the referral ratio. Other `equivalent_type` values
+are `"physical_turns_ratio"` (requires `physical_turns_ratio`),
+`"primary_concentrated_leakage"`, and `"secondary_concentrated_leakage"`.
+An optional `secondary_series_inductance_h` is referred by the selected
+ratio squared. Negative branch leakage indicates a non-passive branch split
+for that choice. Use `.print()` or `.to_dict()` to inspect the result.
 
 ## Development
 
-The following sections describe lower-level implementation and extension
-details. Consumer applications should use the high-level model factory and
-simulation APIs above; use schema and constructor objects directly only when
-extending pyMagFEM or when a factory cannot express the required geometry.
+The public namespace is `pymagfem`; [`model/`](model/) owns construction and
+model validation, and [`fem/`](fem/) owns meshing, solving, post-processing,
+and plotting. The schema and low-level constructors are useful for extensions
+or geometries not expressible by the high-level schemes.
 
-### Winding Insulation Matrix
-
-`model.InsulationSpec` accepts an optional symmetric `w2w_matrix` in metres,
-ordered like the winding definitions:
-
-```python
-insulation = model.InsulationSpec(
-	c2w_left=core_clearance_m,
-	c2w_right=outer_clearance_m,
-	c2w_top=core_clearance_m,
-	c2w_bottom=core_clearance_m,
-	w2w_matrix=[
-		[ins_11, ins_12],
-		[ins_12, ins_22],
-	],
-)
-```
-
-`ins_11` and `ins_22` can be used as same-winding conductor spacing when
-building chamber assignments. Split insulation is specified explicitly on
-`split_chamber`; it is not inferred from assignment order. The matrix must be
-finite, non-negative, square, symmetric, and match the winding count.
-
-Without a matrix, scalar `w2w` remains supported and applies to all pairs.
-Chamber assignments use the matching matrix diagonal for same-winding bundle
-spacing by default. `WindingDefinition.turn_insulation` can override that
-spacing for a particular winding.
-
-### Conductor Mesh Grading
-
-Use `conductor_max_growth` to limit conductor-interior target sizes relative
-to the conductor-boundary geometry size:
-
-```python
-mesh = fem.build_mesh(
-	component,
-	conductor_geometry_size=boundary_size_m,
-	conductor_max_growth=1.5,
-)
-```
-
-The cap is restricted to conductor surfaces and does not impose that size
-on the core or surrounding air. A factor of 1 requests a nearly uniform
-conductor mesh; 1.5 permits moderate interior growth. This controls target
-sizes, not a strict upper bound on every triangle edge. The default `None`
-preserves the previous grading. The same keyword is accepted by
-`simulation.create_mesh()` and `mesh_from_json()`.
-
-### Higher-Level Model and Analysis APIs
-
-The scheme wrappers are the application-level geometry constructors.
-`RadialStack` orders sections inner-to-outer; `AxialStack` orders sections
-top-to-bottom. Each section selects its winding, integer `conductor_count`,
-parallel paths, radial `layers`, `h_loc`, and `v_loc`. The conductor counts
-across a winding's sections must total its electrical turns multiplied by the
-parallel-path count. The compiler allocates conductors across paths in section
-order so each path retains the declared series-turn count. The wrappers create
-placement-only chambers, derive the physical window from the required winding
-envelope and clearances, then compile to the regular FEM model. Direct
-`split_chamber` and `build_chambered_model` remain available for arrangements
-that do not fit these common scheme patterns.
-
-```python
-equivalent = fem.transformer_equivalent(
-	matrix_h, secondary_series_inductance_h=external_secondary_inductance_h,
-)
-equivalent.print()
-parameters = equivalent.to_dict()
-result = fem.solve_operating_point(
-	component, mesh=mesh, frequency_hz=frequency_hz, currents=terminal_phasors,
-)
-losses_w = result.loss_summary()
-```
-
-For voltage-driven operation, use `simulation.solve_voltage(voltage_v,
-winding="primary", nonlinear_materials=...)`. It iteratively adjusts the
-terminal current to meet the requested voltage phasor, reuses the simulation
-mesh, and supports the same nonlinear core materials as `solve()`.
-
-`fem.transformer_equivalent()` accepts four `equivalent_type` values:
-`"balanced_leakage"` uses `sqrt(L11/L22)` and remains the backward-compatible
-default; `"physical_turns_ratio"` requires the positive `physical_turns_ratio`
-argument; `"primary_concentrated_leakage"` selects the ratio that makes the
-secondary leakage zero; and `"secondary_concentrated_leakage"` selects the
-ratio that makes the primary leakage zero. Each mode reconstructs the same
-real inductance matrix, but reports a different referral ratio and leakage
-split. The physical mode is appropriate when referring terminal quantities by
-the actual winding ratio. The balanced mode is convenient for equal referred
-leakage; the concentrated modes show the limiting all-on-one-side models.
-Negative leakage in a selected mode indicates that the chosen ratio does not
-give a passive branch-by-branch T-model for that matrix. The optional external
-secondary series term is referred by the selected ratio squared.
-
-Operating-point solves copy the model instead of overwriting identification
-inputs. Current phasors use peak amplitudes for loss calculations; loss
-summaries include winding transport/proximity and core contributions without
-double-counting their totals.
-
-Run the test suite with:
-
-```bash
-python -m pytest
-```
-
-Runtime dependencies are listed in [`requirements.txt`](requirements.txt),
-development dependencies in [`requirements-dev.txt`](requirements-dev.txt), and
-package metadata in [`pyproject.toml`](pyproject.toml).
+Run tests with `python -m pytest`. Runtime dependencies are in
+[`requirements.txt`](requirements.txt), development dependencies in
+[`requirements-dev.txt`](requirements-dev.txt), and package metadata in
+[`pyproject.toml`](pyproject.toml).

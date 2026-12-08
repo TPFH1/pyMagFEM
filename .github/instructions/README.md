@@ -1,5 +1,14 @@
 # Generalized Core-Window and Winding Construction Plan
 
+> Historical design plan, not current repository instructions. It predates the
+> implemented chamber API and magnetic shunts; its proposed API, scope, and
+> compatibility assumptions are superseded. In particular, sections and
+> assignments use physical `conductor_count`, and shunts are meshed and solved.
+> Follow [repository instructions](../copilot-instructions.md),
+> [winding instructions](winding-parallel-paths.instructions.md), and the
+> [project README](../../README.md) for current behavior and requirements,
+> including backward loading of older model data.
+
 ## Scope
 
 Implement the generalized geometry and winding-construction API entirely in `pyMagFEM`. Update the existing consumer notebooks in `hv-magnetics-data` to use the new API after it is implemented. Do not retain or adapt the old `RadialWindingSpec` / `build_concentric_model` API for backward compatibility; the project API is still under development.

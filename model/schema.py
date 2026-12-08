@@ -14,7 +14,7 @@ from typing import Any
 
 from .volumes import ComponentVolumeSummary
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def _points(value: Any, name: str) -> list[list[float]]:
@@ -66,6 +66,114 @@ class Material:
     relative_permittivity: float = 0.0
     permittivity_loss_angle_deg: float = 0.0
     properties: dict[str, Any] = field(default_factory=dict)
+    thermal: ThermalProperties | None = None
+
+
+@dataclass(frozen=True)
+class ThermalProperties:
+    """Thermal conductivity tensor in W/(m K), aligned to (r, z)."""
+
+    k_r_w_per_m_k: float
+    k_z_w_per_m_k: float | None = None
+
+    def __post_init__(self) -> None:
+        k_z = self.k_r_w_per_m_k if self.k_z_w_per_m_k is None else self.k_z_w_per_m_k
+        if (
+            isinstance(self.k_r_w_per_m_k, bool)
+            or not isinstance(self.k_r_w_per_m_k, (int, float))
+            or not isfinite(self.k_r_w_per_m_k)
+            or self.k_r_w_per_m_k <= 0.0
+        ):
+            raise ValueError("radial thermal conductivity must be finite and positive")
+        if (
+            isinstance(k_z, bool) or not isinstance(k_z, (int, float))
+            or not isfinite(k_z) or k_z <= 0.0
+        ):
+            raise ValueError("axial thermal conductivity must be finite and positive")
+
+
+@dataclass
+class ThermalSettings:
+    """Serializable thermal interface, material assignment, and boundary setup."""
+
+    interfaces: dict[str, dict[str, Any]] = field(default_factory=dict)
+    domain_materials: dict[str, str] = field(default_factory=dict)
+    boundary_conditions: dict[str, dict[str, Any]] = field(default_factory=dict)
+    boundary_precedence: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        allowed_interfaces = {"top", "right", "bottom", "top_right", "bottom_right"}
+        unknown_interfaces = set(self.interfaces) - allowed_interfaces
+        if unknown_interfaces:
+            raise ValueError(f"unknown thermal interfaces: {sorted(unknown_interfaces)}")
+        for name, spec in self.interfaces.items():
+            if (
+                not isinstance(spec, dict)
+                or not isinstance(spec.get("material"), str)
+                or not spec["material"]
+            ):
+                raise ValueError(f"thermal interface {name!r} requires a material name")
+            required = (
+                {"thickness_m"} if name in {"top", "right", "bottom"}
+                else set()
+            )
+            if not required.issubset(spec):
+                raise ValueError(
+                    f"thermal interface {name!r} requires {sorted(required)}"
+                )
+            thickness_keys = (
+                required if required else {"thickness_r_m", "thickness_z_m"}
+            )
+            for key in thickness_keys.intersection(spec):
+                value = spec[key]
+                if key == "thickness_m" and value is None:
+                    raise ValueError(f"thermal interface {name!r} requires a thickness_m")
+                if value is not None and (
+                    isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not isfinite(value) or value < 0.0
+                ):
+                    raise ValueError(f"thermal interface {name!r} {key} must be non-negative")
+            layer_keys = (
+                {"n_layers"} if name in {"top", "right", "bottom"}
+                else {"n_layers_r", "n_layers_z"}
+            )
+            for key in layer_keys.intersection(spec):
+                if isinstance(spec[key], bool) or not isinstance(spec[key], int) or spec[key] < 1:
+                    raise ValueError(f"thermal interface {name!r} {key} must be a positive integer")
+        if any(not isinstance(domain, str) or not domain
+               or not isinstance(material, str) or not material
+               for domain, material in self.domain_materials.items()):
+            raise ValueError("thermal domain materials must be non-empty names")
+        allowed_boundaries = {
+            "top", "right", "bottom", "tim:top", "tim:right", "tim:bottom",
+            "tim:top_right", "tim:bottom_right",
+        }
+        unknown_boundaries = set(self.boundary_conditions) - allowed_boundaries
+        if unknown_boundaries:
+            raise ValueError(f"unknown thermal boundaries: {sorted(unknown_boundaries)}")
+        for boundary, condition in self.boundary_conditions.items():
+            if not isinstance(condition, dict):
+                raise TypeError(f"boundary condition for {boundary!r} must be a mapping")
+            kind = condition.get("type")
+            if kind == "fixed_temperature":
+                temperature = condition.get("temperature_c")
+                if (
+                    temperature is None or isinstance(temperature, bool)
+                    or not isinstance(temperature, (int, float))
+                    or not isfinite(temperature)
+                ):
+                    raise ValueError(f"boundary {boundary!r} requires a finite temperature_c")
+            elif kind != "insulated":
+                raise ValueError(
+                    f"boundary {boundary!r} type must be 'fixed_temperature' or 'insulated'"
+                )
+        if (
+            len(set(self.boundary_precedence)) != len(self.boundary_precedence)
+            or any(not isinstance(name, str) for name in self.boundary_precedence)
+        ):
+            raise ValueError("thermal boundary_precedence must contain unique boundary names")
+        if set(self.boundary_precedence) - allowed_boundaries:
+            raise ValueError("thermal boundary_precedence contains an unknown boundary")
 
 
 @dataclass
@@ -180,6 +288,7 @@ class FEMModel:
     solver: SolverSettings = field(default_factory=SolverSettings)
     output: OutputSettings = field(default_factory=OutputSettings)
     extensions: dict[str, Any] = field(default_factory=dict)
+    thermal: ThermalSettings | None = None
     _legacy: dict[str, Any] = field(default_factory=dict, repr=False)
 
     def physical_volume_summary(self) -> ComponentVolumeSummary:
@@ -360,6 +469,11 @@ def normalize(source: str | Path | Mapping[str, Any] | FEMModel) -> FEMModel:
                     x.get("permittivity_loss_angle_deg", 0.0)
                 ),
                 properties=dict(x.get("properties", {})),
+                thermal=(
+                    ThermalProperties(**x["thermal"])
+                    if x.get("thermal") is not None
+                    else None
+                ),
             )
             for x in data.get("materials", [])
         ]
@@ -399,6 +513,8 @@ def normalize(source: str | Path | Mapping[str, Any] | FEMModel) -> FEMModel:
         )
         model.output = OutputSettings(**{k: data.get("output", {}).get(k, getattr(OutputSettings(), k)) for k in ("directory", "fields")}, metadata=dict(data.get("output", {}).get("metadata", {})))
         model.extensions = dict(data.get("extensions", {}))
+        if data.get("thermal") is not None:
+            model.thermal = ThermalSettings(**data["thermal"])
     validate(model)
     return model
 

@@ -6,6 +6,7 @@ interfaces for the ferrite, air gap, winding window, and conductors.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,48 @@ class AxisymmetricMesh:
     @property
     def elements(self) -> np.ndarray:
         return self.triangles
+
+    @property
+    def fingerprint(self) -> str:
+        """Return a stable identity for the node and triangle ordering."""
+        digest = sha256()
+        digest.update(np.ascontiguousarray(self.points).view(np.uint8))
+        digest.update(np.ascontiguousarray(self.triangles).view(np.uint8))
+        return digest.hexdigest()
+
+    @property
+    def boundary_edges(self) -> dict[str, np.ndarray]:
+        """Return exterior edge pairs classified as axis, top, right, or bottom."""
+        outer = _bounds(self.geometry["p_outer"])
+        edges = np.concatenate(
+            (self.triangles[:, [0, 1]], self.triangles[:, [1, 2]], self.triangles[:, [2, 0]]),
+            axis=0,
+        )
+        edges = np.sort(edges, axis=1)
+        unique, counts = np.unique(edges, axis=0, return_counts=True)
+        exterior = unique[counts == 1]
+        tolerance = max(1e-12, (outer[1] - outer[0]) * 1e-10,
+                        (outer[3] - outer[2]) * 1e-10)
+        selected: dict[str, list[np.ndarray]] = {
+            "axis": [], "top": [], "right": [], "bottom": [],
+        }
+        for edge in exterior:
+            coordinates = self.points[edge]
+            if np.all(np.isclose(coordinates[:, 0], 0.0, atol=tolerance)):
+                label = "axis"
+            elif np.all(np.isclose(coordinates[:, 1], outer[3], atol=tolerance)):
+                label = "top"
+            elif np.all(np.isclose(coordinates[:, 0], outer[1], atol=tolerance)):
+                label = "right"
+            elif np.all(np.isclose(coordinates[:, 1], outer[2], atol=tolerance)):
+                label = "bottom"
+            else:
+                continue
+            selected[label].append(edge)
+        return {
+            name: np.asarray(edges_for_side, dtype=int).reshape(-1, 2)
+            for name, edges_for_side in selected.items()
+        }
 
     def core_domains(self) -> dict[str, np.ndarray]:
         """Return disjoint ferrite element indices for main core and named shunts.

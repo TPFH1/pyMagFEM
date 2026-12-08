@@ -1,5 +1,6 @@
 -r requirements.txt
 jupyter>=1.0
 matplotlib>=3.7
+pandas
 pytest>=7.4
 ruff>=0.6

@@ -37,6 +37,7 @@ from .plot import (
     plot_mesh,
     plot_nonlinear_core_material,
     plot_physical_field,
+    plot_thermal_scheme,
     plot_winding_scheme,
 )
 from .postprocess import (
@@ -70,6 +71,23 @@ from .solver import (
                           solve_axisymmetric,
                           solve_json,
 )
+from .thermal import (
+    BoundaryCondition,
+    DomainTemperature,
+    FixedTemperature,
+    Insulated,
+    ThermalMaterial,
+    ThermalResult,
+    solve_thermal,
+    thermal_materials_from_model,
+)
+from .thermal_mesh import (
+    CornerTIMSpec,
+    SideTIMSpec,
+    ThermalMesh,
+    build_thermal_mesh,
+)
+from .thermal_sources import HeatSource, HeatSourceContribution
 from .voltage_solver import solve_voltage_excitation
 
 __all__ = [
@@ -78,14 +96,25 @@ __all__ = [
                           "COPPER_TEMPERATURE_COEFFICIENT_PER_C",
                           "MU0",
                           "AxisymmetricMesh",
+                          "BoundaryCondition",
+                          "CornerTIMSpec",
+                          "DomainTemperature",
+                          "FixedTemperature",
                           "FrequencyDomainResult",
                           "FrequencyDomainSimulation",
+                          "HeatSource",
+                          "HeatSourceContribution",
+                          "Insulated",
                           "LitzLoss",
                           "LitzProperties",
                           "LossDensities",
                           "NonlinearCoreMaterial",
                           "PhysicalField",
+                          "SideTIMSpec",
                           "SimulationResultReport",
+                          "ThermalMaterial",
+                          "ThermalMesh",
+                          "ThermalResult",
                           "TransformerEquivalent",
                           "WindingLosses",
                           "absolute_to_relative_permeability",
@@ -93,6 +122,7 @@ __all__ = [
                           "average_abs_current_density",
                           "build_mesh",
                           "build_result_report",
+                          "build_thermal_mesh",
                           "compare_domainc_blocks",
                           "complex_conductivity",
                           "complex_relative_permeability",
@@ -125,6 +155,7 @@ __all__ = [
                           "plot_mesh",
                           "plot_nonlinear_core_material",
                           "plot_physical_field",
+                          "plot_thermal_scheme",
                           "plot_winding_scheme",
                           "relative_to_absolute_permeability",
                           "solve_axisymmetric",
@@ -133,7 +164,9 @@ __all__ = [
                           "solve_json",
                           "solve_nonlinear_frequency_domain",
                           "solve_operating_point",
+                          "solve_thermal",
                           "solve_voltage_excitation",
+                          "thermal_materials_from_model",
                           "total_litz_loss_density",
                           "transformer_equivalent",
                           "winding_complex_powers",

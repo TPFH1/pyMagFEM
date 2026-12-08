@@ -23,6 +23,7 @@ notebook = [
     "jupyter>=1.0",
     "matplotlib>=3.7",
     "materialdatabase",
+    "pandas",
 ]
 test = [
     "pytest>=7.4",
@@ -31,6 +32,7 @@ dev = [
     "jupyter>=1.0",
     "matplotlib>=3.7",
     "materialdatabase",
+    "pandas",
     "pytest>=7.4",
     "ruff>=0.6",
 ]

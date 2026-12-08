@@ -1,0 +1,396 @@
+from dataclasses import asdict
+
+import numpy as np
+import pytest
+from matplotlib import pyplot as plt
+from matplotlib.collections import LineCollection, PolyCollection
+
+import fem
+from fem import (
+    AxisymmetricMesh,
+    CornerTIMSpec,
+    FixedTemperature,
+    HeatSource,
+    Insulated,
+    LossDensities,
+    SideTIMSpec,
+    ThermalMaterial,
+    build_thermal_mesh,
+    solve_thermal,
+)
+from model import (
+    FEMModel,
+    Geometry,
+    Material,
+    Region,
+    ThermalProperties,
+    ThermalSettings,
+    normalize,
+)
+
+
+def rectangular_mesh():
+    points = np.array([
+        [0.0, 0.0], [1.0, 0.0], [2.0, 0.0],
+        [0.0, 1.0], [1.0, 1.0], [2.0, 1.0],
+    ])
+    triangles = np.array([
+        [0, 1, 4], [0, 4, 3], [1, 2, 5], [1, 5, 4],
+    ])
+    return AxisymmetricMesh(
+        points=points,
+        triangles=triangles,
+        regions=np.full(4, "air", dtype="U8"),
+        boundaries={},
+        geometry={
+            "p_outer": [[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 1.0]],
+            "p_ww": [[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 1.0]],
+        },
+    )
+
+
+def cylinder_mesh(radial_elements):
+    radii = np.linspace(0.0, 1.0, radial_elements + 1)
+    points = np.asarray([[r, z] for z in (-0.5, 0.5) for r in radii])
+    triangles = []
+    for radial_index in range(radial_elements):
+        lower_left = radial_index
+        lower_right = radial_index + 1
+        upper_left = radial_elements + 1 + radial_index
+        upper_right = upper_left + 1
+        triangles.extend((
+            [lower_left, lower_right, upper_right],
+            [lower_left, upper_right, upper_left],
+        ))
+    corners = [[0.0, -0.5], [1.0, -0.5], [1.0, 0.5], [0.0, 0.5]]
+    return AxisymmetricMesh(
+        points=points,
+        triangles=np.asarray(triangles),
+        regions=np.full(len(triangles), "air", dtype="U8"),
+        boundaries={},
+        geometry={"p_outer": corners, "p_ww": corners},
+    )
+
+
+def test_thermal_mesh_preserves_em_prefix_and_builds_conforming_tim_corners():
+    electromagnetic = rectangular_mesh()
+    assert set(electromagnetic.boundary_edges) == {"axis", "top", "right", "bottom"}
+    thermal = build_thermal_mesh(
+        electromagnetic,
+        top=SideTIMSpec(0.2, "top_tim", n_layers=2),
+        right=SideTIMSpec(0.15, "right_tim", n_layers=2),
+        bottom=SideTIMSpec(0.1, "bottom_tim"),
+        top_right=CornerTIMSpec("corner_tim"),
+        bottom_right=CornerTIMSpec("corner_tim"),
+    )
+
+    assert thermal.em_element_count == len(electromagnetic.triangles)
+    np.testing.assert_array_equal(thermal.points[:len(electromagnetic.points)], electromagnetic.points)
+    np.testing.assert_array_equal(thermal.triangles[:thermal.em_element_count],
+                                  electromagnetic.triangles)
+    assert {"tim:top", "tim:right", "tim:bottom",
+            "tim:top_right", "tim:bottom_right"}.issubset(thermal.domains)
+    assert "axis" in thermal.boundary_edges
+    assert {"tim:top", "tim:right", "tim:bottom",
+            "tim:top_right", "tim:bottom_right"}.issubset(thermal.boundary_edges)
+    assert "tim:top|window" in thermal.interface_edges
+    assert sum(map(len, thermal.domains.values())) == len(thermal.triangles)
+
+
+@pytest.mark.parametrize("corner_r, corner_z", [(0.08, 0.1), (0.25, 0.3)])
+def test_thermal_mesh_matches_interfaces_for_stepped_corner_thicknesses(corner_r, corner_z):
+    mesh = build_thermal_mesh(
+        rectangular_mesh(),
+        top=SideTIMSpec(0.2, "top", n_layers=2),
+        right=SideTIMSpec(0.15, "right", n_layers=2),
+        top_right=CornerTIMSpec(
+            "corner", thickness_r_m=corner_r, thickness_z_m=corner_z,
+            n_layers_r=2, n_layers_z=2,
+        ),
+    )
+    assert "tim:top|tim:top_right" in mesh.interface_edges
+    assert "tim:right|tim:top_right" in mesh.interface_edges
+    assert "tim:top_right" in mesh.boundary_edges
+
+
+def test_active_corner_must_share_an_edge_with_a_side_layer():
+    with pytest.raises(ValueError, match="positive-length edge"):
+        build_thermal_mesh(
+            rectangular_mesh(),
+            top_right=CornerTIMSpec(
+                "corner", thickness_r_m=0.1, thickness_z_m=0.1,
+            ),
+        )
+
+
+def test_heat_source_composition_integrates_uniform_and_localized_power():
+    mesh = build_thermal_mesh(
+        rectangular_mesh(), top=SideTIMSpec(0.2, "tim", n_layers=2),
+    )
+    source = HeatSource(mesh)
+    source.add_uniform("window", total_w=2.0)
+    source.add_distributed("tim:top", 3.0, lambda r, z: r + z + 1.0)
+
+    assert source.totals_w()["window"] == pytest.approx(2.0)
+    assert source.totals_w()["tim:top"] == pytest.approx(3.0)
+    assert source.total_w() == pytest.approx(5.0)
+
+
+def test_thermal_solve_conserves_heat_and_requires_explicit_materials_and_boundaries():
+    mesh = build_thermal_mesh(rectangular_mesh())
+    source = HeatSource(mesh).add_uniform("window", total_w=1.5)
+    result = solve_thermal(
+        mesh,
+        materials={"window": ThermalMaterial(7.0)},
+        heat_source=source,
+        boundary_conditions={
+            "top": FixedTemperature(40.0),
+            "bottom": FixedTemperature(20.0),
+            "right": Insulated(),
+        },
+    )
+    assert result.total_heat_input_w == pytest.approx(1.5)
+    assert sum(result.boundary_heat_flow_w.values()) == pytest.approx(1.5)
+    assert result.energy_balance_residual_w == pytest.approx(0.0, abs=1e-10)
+    assert result.domain_temperatures["window"].maximum_c >= 40.0
+    assert result.temperature_c.shape == (len(mesh.points),)
+    assert result.report()["heat_input_w"]["total"] == pytest.approx(1.5)
+    axes = result.plot_temperature(show_tim=False)
+    assert axes.collections
+    assert axes.get_xlabel() == "Radius r [m]"
+    axes_mm = result.plot_temperature(length_unit="mm")
+    assert axes_mm.get_xlabel() == "Radius r [mm]"
+    assert axes_mm.get_xlim() == pytest.approx(np.asarray(axes.get_xlim()) * 1000)
+    plt.close(axes.figure)
+    plt.close(axes_mm.figure)
+
+    with pytest.raises(ValueError, match="thermal material"):
+        solve_thermal(
+            mesh,
+            materials={},
+            heat_source=source,
+            boundary_conditions={
+                "top": FixedTemperature(40.0),
+                "bottom": FixedTemperature(20.0),
+                "right": Insulated(),
+            },
+        )
+    with pytest.raises(ValueError, match="required for"):
+        solve_thermal(
+            mesh,
+            materials={"window": ThermalMaterial(7.0)},
+            heat_source=source,
+            boundary_conditions={"top": FixedTemperature(20.0)},
+        )
+
+
+@pytest.mark.parametrize("with_tim", [False, True])
+def test_plot_thermal_scheme_shows_tim_and_actual_boundary_segments(with_tim):
+    kwargs = {}
+    if with_tim:
+        kwargs = {
+            "top": SideTIMSpec(0.2, "top_material"),
+            "right": SideTIMSpec(0.15, "right_material"),
+            "bottom": SideTIMSpec(0.1, "bottom_material"),
+            "top_right": CornerTIMSpec("top_corner"),
+            "bottom_right": CornerTIMSpec("bottom_corner"),
+        }
+    mesh = build_thermal_mesh(rectangular_mesh(), **kwargs)
+    corners = mesh.geometry["p_outer"]
+    component = FEMModel(geometry=Geometry(
+        core=Region("core", corners=corners),
+        winding_window=Region("window", corners=corners),
+    ))
+    boundaries = {
+        name: FixedTemperature(35.0) if "bottom" in name else Insulated()
+        for name in mesh.boundary_edges if name != "axis"
+    }
+    overrides = {"tim:bottom": "alternate"} if with_tim else {}
+    fig, ax = plt.subplots()
+    returned = fem.plot_thermal_scheme(
+        component, mesh, boundary_conditions=boundaries, domain_materials=overrides,
+        ax=ax, show_mm_grid=True,
+    )
+    try:
+        assert returned is ax
+        fig.canvas.draw()
+        labels = {text.get_text() for text in ax.get_legend().get_texts()}
+        assert "axis: symmetry" in labels
+        for name, condition in boundaries.items():
+            description = "35 °C" if isinstance(condition, FixedTemperature) else "insulated"
+            assert f"{name}: {description}" in labels
+        tim_domains = [name for name in mesh.domains if name.startswith("tim:")]
+        assert len([item for item in ax.collections if isinstance(item, PolyCollection)]) == len(
+            tim_domains
+        )
+        for domain in tim_domains:
+            assert f"{domain}: {overrides.get(domain, mesh.domain_materials[domain])}" in labels
+        boundary_collections = [
+            item for item in ax.collections if isinstance(item, LineCollection)
+        ][-len(mesh.boundary_edges):]
+        for (name, edges), collection in zip(mesh.boundary_edges.items(), boundary_collections):
+            np.testing.assert_allclose(collection.get_segments(), mesh.points[edges] * 1000)
+        np.testing.assert_allclose(
+            [*ax.get_xlim(), *ax.get_ylim()],
+            [mesh.points[:, 0].min() * 1000, mesh.points[:, 0].max() * 1000,
+             mesh.points[:, 1].min() * 1000, mesh.points[:, 1].max() * 1000],
+        )
+    finally:
+        plt.close(fig)
+
+    with pytest.raises(ValueError, match="required for"):
+        fem.plot_thermal_scheme(component, mesh, boundary_conditions={})
+    with pytest.raises(ValueError, match="unknown thermal boundaries"):
+        fem.plot_thermal_scheme(
+            component, mesh, boundary_conditions={**boundaries, "nonexistent": Insulated()},
+        )
+
+
+def test_conflicting_corner_temperatures_require_precedence():
+    mesh = build_thermal_mesh(rectangular_mesh())
+    source = HeatSource(mesh)
+    materials = {"window": ThermalMaterial(1.0)}
+    with pytest.raises(ValueError, match="conflicting fixed temperatures"):
+        solve_thermal(
+            mesh,
+            materials=materials,
+            heat_source=source,
+            boundary_conditions={
+                "top": FixedTemperature(20.0),
+                "right": FixedTemperature(30.0),
+                "bottom": Insulated(),
+            },
+        )
+    resolved = solve_thermal(
+        mesh,
+        materials=materials,
+        heat_source=source,
+        boundary_conditions={
+            "top": FixedTemperature(20.0),
+            "right": FixedTemperature(30.0),
+            "bottom": Insulated(),
+        },
+        boundary_precedence=("top", "right"),
+    )
+    assert resolved.temperature_c[5] == pytest.approx(20.0)
+
+
+def test_uniformly_heated_cylinder_matches_analytic_radial_temperature():
+    radius_m = 1.0
+    conductivity = 10.0
+    source_density = 1e6
+    em_mesh = cylinder_mesh(192)
+    mesh = build_thermal_mesh(em_mesh)
+    heat = HeatSource(mesh).add_uniform(
+        "window", density_w_per_m3=source_density,
+    )
+    result = solve_thermal(
+        mesh,
+        materials={"window": ThermalMaterial(conductivity)},
+        heat_source=heat,
+        boundary_conditions={
+            "top": Insulated(),
+            "right": FixedTemperature(0.0),
+            "bottom": Insulated(),
+        },
+    )
+    exact = source_density / (4.0 * conductivity) * (
+        radius_m**2 - em_mesh.points[:, 0] ** 2
+    )
+    np.testing.assert_allclose(
+        result.temperature_c[:len(em_mesh.points)], exact, rtol=0.0015, atol=1e-8,
+    )
+
+
+def test_heat_sources_reject_mixed_meshes_and_replace_domain_contributions():
+    first = build_thermal_mesh(rectangular_mesh())
+    second = build_thermal_mesh(
+        rectangular_mesh(), top=SideTIMSpec(0.1, "tim"),
+    )
+    source = HeatSource(first).add_uniform("window", total_w=1.0)
+    source.add_uniform("window", total_w=2.0, replace=True)
+    assert source.total_w() == pytest.approx(2.0)
+    with pytest.raises(ValueError, match="same mesh"):
+        solve_thermal(
+            second,
+            materials={"window": ThermalMaterial(1.0), "tim": ThermalMaterial(1.0)},
+            heat_source=source,
+            boundary_conditions={
+                "top": FixedTemperature(20.0),
+                "bottom": FixedTemperature(20.0),
+                "right": Insulated(),
+                "tim:top": Insulated(),
+            },
+        )
+
+
+def test_loss_density_objects_carry_and_validate_the_em_mesh_identity():
+    em_mesh = rectangular_mesh()
+    thermal_mesh = build_thermal_mesh(em_mesh)
+    densities = LossDensities(
+        np.ones(len(em_mesh.triangles)),
+        np.zeros(len(em_mesh.triangles)),
+        mesh_fingerprint="different-mesh",
+    )
+    with pytest.raises(ValueError, match="different EM meshes"):
+        HeatSource(thermal_mesh).add_loss_densities(densities)
+
+
+def test_thermal_settings_and_material_properties_round_trip():
+    component = FEMModel(
+        geometry=Geometry(
+            core=Region("core", "ferrite", [[0.0, -0.5], [2.0, -0.5], [2.0, 0.5], [0.0, 0.5]]),
+            winding_window=Region(
+                "window", "air", [[0.5, -0.25], [1.5, -0.25], [1.5, 0.25], [0.5, 0.25]],
+            ),
+        ),
+        materials=[
+            Material("ferrite", thermal=ThermalProperties(5.0, 4.0)),
+            Material("potting", thermal=ThermalProperties(7.0)),
+        ],
+        thermal=ThermalSettings(
+            interfaces={
+                "bottom": {
+                    "thickness_m": 0.001, "material": "potting", "n_layers": 2,
+                },
+            },
+            domain_materials={"window": "potting"},
+            boundary_conditions={
+                "bottom": {"type": "fixed_temperature", "temperature_c": 25.0},
+            },
+            boundary_precedence=["bottom"],
+        ),
+    )
+    restored = normalize(asdict(component))
+    assert restored.version == 2
+    assert restored.thermal == component.thermal
+    assert restored.materials[0].thermal == ThermalProperties(5.0, 4.0)
+    assert restored.materials[1].thermal == ThermalProperties(7.0)
+    assert fem.thermal_materials_from_model(restored) == {
+        "ferrite": fem.ThermalMaterial(5.0, 4.0),
+        "potting": fem.ThermalMaterial(7.0),
+    }
+
+
+def test_serialized_thermal_settings_configure_mesh_materials_and_boundaries():
+    settings = ThermalSettings(
+        interfaces={
+            "bottom": {"thickness_m": 0.1, "material": "tim", "n_layers": 2},
+        },
+        domain_materials={"window": "potting"},
+        boundary_conditions={
+            "top": {"type": "fixed_temperature", "temperature_c": 40.0},
+            "right": {"type": "insulated"},
+            "tim:bottom": {"type": "fixed_temperature", "temperature_c": 20.0},
+        },
+    )
+    mesh = build_thermal_mesh(rectangular_mesh(), settings=settings)
+    source = HeatSource(mesh).add_uniform("window", total_w=1.0)
+    result = solve_thermal(
+        mesh,
+        materials={"potting": ThermalMaterial(7.0), "tim": ThermalMaterial(1.0)},
+        heat_source=source,
+        settings=settings,
+    )
+    assert result.boundary_heat_flow_w["tim:bottom"] > 0.0
+    assert result.domain_temperatures["window"].volume_mean_c > 20.0

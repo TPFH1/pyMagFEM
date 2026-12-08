@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Protocol
 
 import numpy as np
 
@@ -18,6 +19,11 @@ from .physics import (
 from .preprocess import AxisymmetricMesh
 
 
+class _TriangleMesh(Protocol):
+    points: np.ndarray
+    triangles: np.ndarray
+
+
 @dataclass(frozen=True)
 class LossDensities:
     """Time-average losses in W/m^3, evaluated from peak field phasors.
@@ -26,17 +32,19 @@ class LossDensities:
     Electrical losses include solid Joule, Litz transport/skin, and core
     conduction/dielectric losses. Magnetic losses include core magnetic and
     Litz proximity losses. Unselected and lossless regions contain zero.
+    ``mesh_fingerprint`` identifies the originating mesh ordering.
     """
 
     electrical: np.ndarray
     magnetic: np.ndarray
+    mesh_fingerprint: str | None = None
 
     @property
     def total(self) -> np.ndarray:
         return self.electrical + self.magnetic
 
 
-def element_volumes(mesh: AxisymmetricMesh) -> np.ndarray:
+def element_volumes(mesh: _TriangleMesh) -> np.ndarray:
     """Return revolved triangle volumes in m^3, in mesh element order.
 
     Mesh coordinates are ``(r, z)`` in metres. The centroid radius integrates
@@ -147,4 +155,4 @@ def loss_densities(
                 np.mean(a_phi[mesh.triangles[core_elements]], axis=1), frequency,
             )
             electrical[core_elements] = core_electric_loss_density(e_field, sigma)
-    return LossDensities(electrical, magnetic)
+    return LossDensities(electrical, magnetic, mesh.fingerprint)

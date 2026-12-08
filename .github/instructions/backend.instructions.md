@@ -20,7 +20,8 @@ in the [project README](../../README.md).
 - [`model/schema.py`](../../model/schema.py) owns the model representation,
   loading, normalization, validation, and conversion to solver geometry.
   [`model/volumes.py`](../../model/volumes.py) calculates physical core and
-  copper volumes from the model without a mesh.
+  copper volumes from the model without a mesh. Thermal properties and
+  optional `ThermalSettings` are versioned schema data.
 - [`fem/preprocess.py`](../../fem/preprocess.py) converts the model to an
   axisymmetric Gmsh mesh. It retains physical conductor regions and identifies
   main-core and shunt domains. Mesh sizes are targets, not strict edge limits.
@@ -40,6 +41,12 @@ in the [project README](../../README.md).
   linkages, voltages, powers, and inductance identification.
   [`fem/plot.py`](../../fem/plot.py) and [`fem/report.py`](../../fem/report.py)
   present these results.
+- [`fem/thermal_mesh.py`](../../fem/thermal_mesh.py) builds thermal-only
+  interface layers; [`fem/thermal_sources.py`](../../fem/thermal_sources.py)
+  composes volumetric heat sources; [`fem/thermal.py`](../../fem/thermal.py)
+  solves steady axisymmetric conduction and reports temperatures and heat balance.
+  `fem.plot_thermal_scheme()` overlays interface domains and explicit boundary
+  conditions on the winding layout; both thermal plots accept metres or millimetres.
 
 ## Contracts to preserve
 
@@ -61,6 +68,15 @@ in the [project README](../../README.md).
   conductor-specific and Litz effective properties in solve results and
   post-processing. Domain selection for core losses changes integration,
   not the field solution.
+- Thermal meshes preserve the electromagnetic element sequence as a prefix,
+  so densities from that mesh can be reused directly. Every material
+  conductivity and exposed non-axis boundary condition is explicit. Thermal
+  conduction currently assumes full axisymmetry and omits convection,
+  radiation, transient storage, and temperature-dependent properties.
+- Models without thermal fields remain loadable. Keep thermal interface and
+  boundary settings serializable through the model schema round trip; do not
+  add design-specific material values or boundary temperatures to generic
+  defaults.
 - Per-conductor source voltages include resistive and induced contributions;
   terminal voltages combine them under the ideal-sharing model. Inductance
   matrix identification is linear, not an incremental nonlinear calculation.

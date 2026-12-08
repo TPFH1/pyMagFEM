@@ -27,6 +27,8 @@ if TYPE_CHECKING:
     from matplotlib.figure import Figure
 
     from .nonlinear import NonlinearCoreMaterial
+    from .thermal import BoundaryCondition
+    from .thermal_mesh import ThermalMesh
 
 MU0 = 4e-7 * np.pi
 
@@ -279,6 +281,127 @@ def plot_winding_scheme(
     return ax
 
 
+def plot_thermal_scheme(
+    component: FEMModel,
+    mesh: ThermalMesh,
+    *,
+    boundary_conditions: Mapping[str, BoundaryCondition],
+    domain_materials: Mapping[str, str] | None = None,
+    ax=None,
+    length_unit: str = "mm",
+    winding_labels: Mapping[str, str] | None = None,
+    label_fontsize: float = 8.0,
+    show_mm_grid: bool = False,
+):
+    """Plot the winding layout, thermal interfaces, and external boundary conditions.
+
+    ``mesh`` must be the thermal mesh for ``component``. TIM material names
+    come from the mesh and can be overridden by ``domain_materials``, as in
+    :func:`solve_thermal`. Every exposed non-axis boundary must have an
+    explicit condition; the axis is displayed as insulated by symmetry.
+    Lengths are displayed in metres or millimetres. Returns the axes.
+    """
+    try:
+        import matplotlib.pyplot as plt
+        from matplotlib.collections import LineCollection, PolyCollection
+        from matplotlib.lines import Line2D
+        from matplotlib.patches import Patch
+    except ImportError as exc:
+        raise RuntimeError("plot_thermal_scheme requires matplotlib") from exc
+
+    from .thermal import FixedTemperature, Insulated
+    from .thermal_mesh import ThermalMesh
+
+    if not isinstance(mesh, ThermalMesh):
+        raise TypeError("mesh must be a ThermalMesh; call build_thermal_mesh first")
+    valid_boundaries = set(mesh.boundary_edges) - {"axis"}
+    unknown = set(boundary_conditions) - valid_boundaries
+    if unknown:
+        raise ValueError(f"unknown thermal boundaries: {sorted(unknown)}")
+    missing = valid_boundaries - set(boundary_conditions)
+    if missing:
+        raise ValueError(f"thermal boundary conditions are required for: {sorted(missing)}")
+    if any(not isinstance(value, (FixedTemperature, Insulated))
+           for value in boundary_conditions.values()):
+        raise TypeError("boundary conditions must be FixedTemperature or Insulated")
+
+    selected_materials = dict(mesh.domain_materials)
+    if domain_materials is not None:
+        unknown_domains = set(domain_materials) - set(mesh.domains)
+        if unknown_domains:
+            raise ValueError(f"material mapping contains unknown domains: {sorted(unknown_domains)}")
+        selected_materials.update(domain_materials)
+    tim_domains = sorted(name for name in mesh.domains if name.startswith("tim:"))
+    missing_tim_materials = set(tim_domains) - set(selected_materials)
+    if missing_tim_materials:
+        raise ValueError(f"thermal materials are required for domains: {sorted(missing_tim_materials)}")
+
+    if ax is None:
+        _, ax = plt.subplots()
+    scale, _ = _length_scale(length_unit)
+    plot_winding_scheme(
+        component,
+        ax=ax,
+        length_unit=length_unit,
+        winding_labels=winding_labels,
+        label_fontsize=label_fontsize,
+        show_mm_grid=show_mm_grid,
+    )
+
+    legend_handles = []
+    colors = plt.get_cmap("tab20")
+    for index, domain in enumerate(tim_domains):
+        color = colors(index % 20)
+        ax.add_collection(PolyCollection(
+            scale * mesh.points[mesh.triangles[mesh.domains[domain]]],
+            facecolors=[color],
+            edgecolors="none",
+            alpha=0.5,
+            zorder=1,
+        ))
+        legend_handles.append(Patch(
+            facecolor=color,
+            alpha=0.5,
+            label=f"{domain}: {selected_materials[domain]}",
+        ))
+
+    for name, edges in mesh.interface_edges.items():
+        if any(domain.startswith("tim:") for domain in name.split("|")):
+            ax.add_collection(LineCollection(
+                scale * mesh.points[edges], colors="#555555", linewidths=0.7, zorder=3,
+            ))
+
+    for name, edges in mesh.boundary_edges.items():
+        if name == "axis":
+            color, linestyle, label = "#555555", ":", "axis: symmetry"
+        else:
+            condition = boundary_conditions[name]
+            if isinstance(condition, FixedTemperature):
+                color, linestyle = "#c0392b", "-"
+                label = f"{name}: {condition.temperature_c:g} °C"
+            else:
+                color, linestyle, label = "#2166ac", "--", f"{name}: insulated"
+        ax.add_collection(LineCollection(
+            scale * mesh.points[edges],
+            colors=color,
+            linestyles=linestyle,
+            linewidths=2.0,
+            clip_on=False,
+            zorder=5,
+        ))
+        legend_handles.append(Line2D(
+            [], [], color=color, linestyle=linestyle, linewidth=2.0, label=label,
+        ))
+
+    _plot_domain_limits(mesh, ax, scale)
+    ax.set_title("Thermal scheme")
+    ax.legend(
+        handles=legend_handles, loc="upper center", bbox_to_anchor=(0.5, -0.16),
+        ncol=2, fontsize=7, frameon=False,
+    )
+    return ax
+
+
 def _length_scale(length_unit: str) -> tuple[float, str]:
     scales = {"m": 1.0, "mm": 1e3}
     try:
@@ -287,7 +410,7 @@ def _length_scale(length_unit: str) -> tuple[float, str]:
         raise ValueError("length_unit must be 'm' or 'mm'") from exc
 
 
-def _plot_domain_limits(mesh: AxisymmetricMesh, ax, scale: float) -> None:
+def _plot_domain_limits(mesh: AxisymmetricMesh | ThermalMesh, ax, scale: float) -> None:
     limits = scale * mesh.points
     ax.set_xlim(float(limits[:, 0].min()), float(limits[:, 0].max()))
     ax.set_ylim(float(limits[:, 1].min()), float(limits[:, 1].max()))

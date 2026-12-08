@@ -183,6 +183,115 @@ circuits have zero current. The lower-level `fem.solve_axisymmetric` provides
 magnetostatic field solves. `model.load` and `fem.mesh_from_json` load
 serialized models for lower-level workflows.
 
+## Steady thermal conduction
+
+The thermal solver consumes element loss densities in W/m^3 and solves
+steady, axisymmetric conduction only. It does not model convection, radiation,
+or temperature-dependent properties. Material conductivities and boundary
+conditions are explicit; no thermal defaults are applied.
+
+The electromagnetic mesh is unchanged. `build_thermal_mesh()` retains its
+original element order, then optionally adds thermal-only interface layers
+outside the top, right, and bottom core boundaries. `CornerTIMSpec` adds the
+top-right or bottom-right domain; an omitted corner thickness inherits the
+corresponding side thickness. Each active layer has a material name and at
+least one element through its thickness.
+
+```python
+thermal_mesh = fem.build_thermal_mesh(
+    mesh,
+    bottom=fem.SideTIMSpec(
+        thickness_m=bottom_tim_thickness_m,
+        material="bottom_tim",
+        n_layers=2,
+    ),
+)
+heat = fem.HeatSource(thermal_mesh)
+heat.add_loss_densities(result.loss_densities())
+
+# Assign every thermal domain to a named material. Replace these mappings and
+# conductivity values with the selected design's thermal data.
+domain_materials = {
+    domain: (
+        "ferrite" if domain == "main_core" or domain.startswith("shunt:")
+        else "copper" if domain.startswith("conductor_")
+        else "bottom_tim" if domain.startswith("tim:")
+        else "potting"
+    )
+    for domain in thermal_mesh.domains
+}
+boundary_conditions = {
+    "top": fem.FixedTemperature(60.0),
+    "right": fem.Inulated(),
+    "tim:bottom": fem.FixedTemperature(25.0),
+}
+thermal = fem.solve_thermal(
+    thermal_mesh,
+    materials={
+        "ferrite": fem.ThermalMaterial(k_r_w_per_m_k=5.0),
+        "copper": fem.ThermalMaterial(k_r_w_per_m_k=390.0),
+        "potting": fem.ThermalMaterial(k_r_w_per_m_k=7.0),
+        "bottom_tim": fem.ThermalMaterial(k_r_w_per_m_k=3.0),
+    },
+    domain_materials=domain_materials,
+    heat_source=heat,
+    boundary_conditions=boundary_conditions,
+)
+print(thermal.domain_temperatures)
+print(thermal.energy_balance_residual_w)
+```
+
+`HeatSource` supports uniform domain losses, per-element densities, selected
+loss-density components, and a spatial shape normalized to a target power.
+Additions combine by default. Electromagnetic loss arrays are accepted without
+interpolation because the original electromagnetic elements are a prefix of
+the thermal mesh. Sweeps and multi-solve loss accounting can add contributions
+from their own result arrays independently.
+
+Boundary conditions are explicit for every exposed non-axis boundary:
+`FixedTemperature` or `Insulated`. The axis at `r=0` is always insulated by
+symmetry. The solver rejects incompatible fixed temperatures at shared corner
+nodes unless `boundary_precedence` is supplied. Results include nodal and
+element temperatures, per-domain statistics, boundary heat flows, and an
+energy-balance residual; `plot_temperature(show_tim=False)` hides the interface
+layers for a core/window view, and `report()` returns a JSON-serializable
+summary.
+
+To compare the component and its cooling setup with the temperature field, use
+the thermal mesh and the same boundary conditions and material mapping passed
+to the solve:
+
+```python
+import matplotlib.pyplot as plt
+
+fig, axes = plt.subplots(1, 2, figsize=(12, 5), layout="constrained")
+fem.plot_thermal_scheme(
+    component, thermal_mesh, boundary_conditions=boundary_conditions,
+    domain_materials=domain_materials, ax=axes[0], show_mm_grid=True,
+)
+thermal.plot_temperature(ax=axes[1], length_unit="mm")
+```
+
+The scheme includes winding labels, thermal interface domains and material
+names, exposed boundary conditions, and axis symmetry. `plot_temperature()`
+defaults to metres; both plots accept `"m"` or `"mm"`.
+
+Thermal data can also be stored with the versioned model schema. Set
+`Material.thermal` to `model.ThermalProperties(k_r_w_per_m_k=..., ...)` and
+`FEMModel.thermal` to `model.ThermalSettings`. Settings store interface
+specifications, domain-to-material names, boundary conditions (types
+`"fixed_temperature"` or `"insulated"`), and corner precedence. Use
+`build_thermal_mesh(mesh, settings=component.thermal)`,
+`fem.thermal_materials_from_model(component)`, and
+`solve_thermal(..., settings=component.thermal)` to apply them. Models without
+thermal fields continue to load with no thermal assumptions.
+
+The thermal interpretation assumes full axisymmetry. A non-axisymmetric core
+feature, such as an E-core outer leg, is represented as a complete ring; this
+changes its cooling area and heat spreading. Temperature feedback into material
+properties, convection, radiation, segmented boundaries, and transient
+conduction are not implemented.
+
 ## Results, plots, and reports
 
 `FrequencyDomainResult` provides `magnetic_flux_density()`,

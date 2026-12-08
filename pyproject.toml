@@ -13,7 +13,7 @@ license = { text = "MIT" }
 dependencies = [
     "numpy>=1.24",
     "scipy>=1.10",
-    "triangle>=20250106",
+    "matplotlib>=3.7",
     "pygmsh>=7.1",
     "gmsh>=4.11",
 ]
@@ -21,7 +21,6 @@ dependencies = [
 [project.optional-dependencies]
 notebook = [
     "jupyter>=1.0",
-    "matplotlib>=3.7",
     "materialdatabase",
     "pandas",
 ]
@@ -30,7 +29,6 @@ test = [
 ]
 dev = [
     "jupyter>=1.0",
-    "matplotlib>=3.7",
     "materialdatabase",
     "pandas",
     "pytest>=7.4",

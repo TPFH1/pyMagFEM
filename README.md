@@ -255,6 +255,9 @@ interpolation because the original electromagnetic elements are a prefix of
 the thermal mesh. Sweeps and multi-solve loss accounting can add contributions
 from their own result arrays independently.
 
+`fem.winding_conductor_domains(component, mesh)` maps winding placement order
+to physical `conductor_N` domains and checks that the mesh regions match.
+
 For Litz winding ends, `winding_end_connectors()` creates one lumped thermal
 link at each end of every parallel path. Each link uses the strand copper
 cross-section and its specified full length. The endpoint allocation follows
@@ -285,7 +288,9 @@ the reservoir is hotter. `connector_flows` records the applied flow and both
 temperatures; they need only agree within the requested tolerance. The
 original source is unchanged, and generated heat equals outward boundary
 flow plus signed connector flow. The FEM solution instead reports the net
-heat input after connector exchange.
+heat input after connector exchange. `coupled.report()` provides a
+JSON-serializable summary including the applied flows, assumed and solved
+temperatures, convergence, heat balance, and underlying thermal report.
 
 Boundary conditions are explicit for every exposed non-axis boundary:
 `FixedTemperature` or `Insulated`. The axis at `r=0` is always insulated by

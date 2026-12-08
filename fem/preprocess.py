@@ -125,6 +125,29 @@ class AxisymmetricMesh:
         return areas
 
 
+def winding_conductor_domains(
+    model: FEMModel, mesh: AxisymmetricMesh | None = None,
+) -> dict[str, tuple[str, ...]]:
+    """Map each winding's physical placement order to conductor domain names.
+
+    If a mesh is supplied, require its conductor regions to match the model.
+    """
+    domains: dict[str, tuple[str, ...]] = {}
+    offset = 0
+    for winding in model.windings:
+        if winding.name in domains:
+            raise ValueError(f"duplicate winding name: {winding.name!r}")
+        domains[winding.name] = tuple(
+            f"conductor_{index}" for index in range(offset, offset + len(winding.turns))
+        )
+        offset += len(winding.turns)
+    if mesh is not None:
+        expected = {name for winding_domains in domains.values() for name in winding_domains}
+        if expected != set(mesh.conductor_regions or {}):
+            raise ValueError("Physical conductor domains do not match the winding placements")
+    return domains
+
+
 def load_geometry(source: str | Path | dict[str, Any] | FEMModel) -> dict[str, Any]:
     """Load JSON or a model object and return the flat FEM geometry mapping."""
     return source.legacy_geometry() if isinstance(source, FEMModel) else load(source).legacy_geometry()

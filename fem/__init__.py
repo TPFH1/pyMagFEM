@@ -61,7 +61,9 @@ from .postprocess import (
                           winding_terminal_voltages,
                           winding_voltages,
 )
-from .preprocess import AxisymmetricMesh, build_mesh, load_geometry, mesh_from_json
+from .preprocess import (
+    AxisymmetricMesh, build_mesh, load_geometry, mesh_from_json, winding_conductor_domains,
+)
 from .report import SimulationResultReport, build_result_report
 from .simulation import FrequencyDomainResult, FrequencyDomainSimulation, solve_operating_point
 from .solver import (
@@ -181,6 +183,7 @@ __all__ = [
                           "total_litz_loss_density",
                           "transformer_equivalent",
                           "winding_complex_powers",
+                          "winding_conductor_domains",
                           "winding_end_connectors",
                           "winding_copper_losses",
                           "winding_flux_linkage",

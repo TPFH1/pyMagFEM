@@ -24,7 +24,9 @@ in the [project README](../../README.md).
   optional `ThermalSettings` are versioned schema data.
 - [`fem/preprocess.py`](../../fem/preprocess.py) converts the model to an
   axisymmetric Gmsh mesh. It retains physical conductor regions and identifies
-  main-core and shunt domains. Mesh sizes are targets, not strict edge limits.
+  main-core and shunt domains. `winding_conductor_domains()` maps placement
+  order to conductor regions and can check the mesh. Mesh sizes are targets,
+  not strict edge limits.
 - [`fem/simulation.py`](../../fem/simulation.py) is the high-level
   frequency-domain facade and result object. [`fem/solver.py`](../../fem/solver.py)
   implements the magnetostatic solve; [`fem/frequency_solver.py`](../../fem/frequency_solver.py),
@@ -79,7 +81,8 @@ in the [project README](../../README.md).
 - Connector heat flow is transport, not electromagnetic generation. Preserve
   the original source and report signed applied connector flow separately from
   net FEM input and boundary reactions. Endpoint mappings follow idealized
-  path-local placement ordering, not a validated wiring network.
+  path-local placement ordering, not a validated wiring network. Connector
+  reports retain both assumed and solved hot temperatures.
 - The optional inner-clearance bobbin is an air-equivalent electromagnetic
   region and a distinct thermal domain. Its conforming boundary is inserted
   before the EM solve; conductor and shunt overlaps are invalid. Assign its

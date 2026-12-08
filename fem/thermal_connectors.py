@@ -14,6 +14,7 @@ from model.schema import ThermalSettings
 from .thermal import BoundaryCondition, ThermalMaterial, ThermalResult, solve_thermal
 from .thermal_mesh import ThermalMesh
 from .thermal_sources import HeatSource
+from .preprocess import winding_conductor_domains
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,29 @@ class ConnectorThermalResult:
             - self.connector_heat_flow_w
         )
 
+    def report(self) -> dict[str, object]:
+        """Return JSON-serializable connector flows and thermal heat accounting."""
+        return {
+            "thermal": self.thermal_result.report(),
+            "generated_heat_w": self.generated_heat_w,
+            "connector_heat_flow_w": self.connector_heat_flow_w,
+            "energy_balance_residual_w": self.energy_balance_residual_w,
+            "iterations": self.iterations,
+            "max_temperature_difference_k": self.max_temperature_difference_k,
+            "connector_flows": [
+                {
+                    "connector": flow.connector.name,
+                    "domain": flow.connector.domain,
+                    "resistance_k_per_w": 1.0 / flow.connector.conductance_w_per_k,
+                    "cold_c": flow.connector.cold_temperature_c,
+                    "assumed_hot_c": flow.assumed_hot_temperature_c,
+                    "solved_hot_c": flow.solved_hot_temperature_c,
+                    "outward_w": flow.outward_w,
+                }
+                for flow in self.connector_flows
+            ],
+        }
+
 
 def winding_end_connectors(
     model: FEMModel,
@@ -89,21 +113,21 @@ def winding_end_connectors(
     definitions = {conductor.name: conductor for conductor in model.conductors}
     if len(definitions) != len(model.conductors):
         raise ValueError("conductor names must be unique")
-    if len({winding.name for winding in model.windings}) != len(model.windings):
-        raise ValueError("winding names must be unique")
+    domains_by_winding = winding_conductor_domains(model)
     circuits = {circuit.name: circuit for circuit in model.circuits}
     if len(circuits) != len(model.circuits):
         raise ValueError("circuit names must be unique")
 
     connectors: list[ThermalConnector] = []
-    offset = 0
     for winding in model.windings:
-        paths: dict[int, list[tuple[int, int, str]]] = {
+        paths: dict[int, list[tuple[int, str, str]]] = {
             path: [] for path in range(winding.parallel_paths)
         }
         missing_indices = ["turn_index" not in turn.metadata for turn in winding.turns]
         legacy_single = winding.parallel_paths == 1 and all(missing_indices)
-        for index, turn in enumerate(winding.turns):
+        for index, (turn, domain) in enumerate(zip(
+            winding.turns, domains_by_winding[winding.name],
+        )):
             path = turn.parallel_path
             if path is None and winding.parallel_paths == 1:
                 path = 0
@@ -112,8 +136,7 @@ def winding_end_connectors(
             turn_index = index if legacy_single else turn.metadata.get("turn_index")
             if isinstance(turn_index, bool) or not isinstance(turn_index, Integral) or turn_index < 0:
                 raise ValueError(f"winding {winding.name!r} has a missing or invalid turn_index")
-            paths[path].append((int(turn_index), offset + index, turn.conductor or winding.conductor))
-        offset += len(winding.turns)
+            paths[path].append((int(turn_index), domain, turn.conductor or winding.conductor))
         counts = {len(turns) for turns in paths.values()}
         if len(counts) != 1 or 0 in counts:
             raise ValueError(f"winding {winding.name!r} has unequal or empty paths")
@@ -124,7 +147,7 @@ def winding_end_connectors(
             turns.sort()
             if [item[0] for item in turns] != list(range(len(turns))):
                 raise ValueError(f"winding {winding.name!r} path {path} has invalid turn ordering")
-            for end, (_, physical_index, conductor_name) in zip(("first", "last"), (turns[0], turns[-1])):
+            for end, (_, domain, conductor_name) in zip(("first", "last"), (turns[0], turns[-1])):
                 conductor = definitions.get(conductor_name)
                 if conductor is None:
                     raise ValueError(f"unknown conductor {conductor_name!r}")
@@ -143,7 +166,7 @@ def winding_end_connectors(
                 conductance = copper_conductivity_w_per_m_k * strands * pi * (diameter / 2) ** 2 / length_m
                 connectors.append(ThermalConnector(
                     name=f"{winding.name}:path_{path}:{end}",
-                    domain=f"conductor_{physical_index}",
+                    domain=domain,
                     conductance_w_per_k=conductance,
                     cold_temperature_c=cold_temperature_c,
                 ))

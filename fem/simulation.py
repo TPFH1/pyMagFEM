@@ -27,7 +27,7 @@ from .postprocess import (
     winding_terminal_voltages,
     winding_voltages,
 )
-from .preprocess import AxisymmetricMesh, build_mesh
+from .preprocess import AxisymmetricMesh, build_mesh, winding_conductor_domains
 
 
 def _material_map(model: FEMModel) -> dict[str, Any]:
@@ -278,13 +278,9 @@ class FrequencyDomainResult:
         """
         conductor_losses = self._conductor_losses()
         losses = {}
-        conductor_index = 0
+        domains_by_winding = winding_conductor_domains(self.model)
         for winding in self.model.windings:
-            per_turn = []
-            for turn in winding.turns:
-                name = f"conductor_{conductor_index}"
-                per_turn.append(conductor_losses[name])
-                conductor_index += 1
+            per_turn = [conductor_losses[name] for name in domains_by_winding[winding.name]]
             losses[winding.name] = WindingLosses(tuple(per_turn))
         return losses
 

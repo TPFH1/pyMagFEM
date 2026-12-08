@@ -1,4 +1,5 @@
 from dataclasses import asdict
+import json
 
 import numpy as np
 import pytest
@@ -31,6 +32,25 @@ from model import (
     Winding,
     normalize,
 )
+
+
+def test_winding_conductor_domains_preserves_placement_order_and_checks_mesh():
+    component = FEMModel(windings=[
+        Winding("primary", turns=[TurnPlacement([0, 0]), TurnPlacement([0, 0])]),
+        Winding("secondary", turns=[TurnPlacement([0, 0])]),
+    ])
+    mesh = rectangular_mesh()
+    mesh.conductor_regions = {f"conductor_{index}": np.array([index]) for index in range(3)}
+    assert fem.winding_conductor_domains(component, mesh) == {
+        "primary": ("conductor_0", "conductor_1"),
+        "secondary": ("conductor_2",),
+    }
+    del mesh.conductor_regions["conductor_1"]
+    with pytest.raises(ValueError, match="do not match"):
+        fem.winding_conductor_domains(component, mesh)
+    component.windings[1].name = "primary"
+    with pytest.raises(ValueError, match="duplicate winding"):
+        fem.winding_conductor_domains(component)
 
 
 def test_winding_end_connectors_follow_path_local_order_and_handle_one_turn():
@@ -107,6 +127,17 @@ def test_connector_thermal_iteration_balances_heat_and_preserves_generation(cold
         10 - result.connector_heat_flow_w
     )
     assert result.energy_balance_residual_w == pytest.approx(0, abs=1e-9)
+    report = result.report()
+    json.dumps(report)
+    assert report["generated_heat_w"] == pytest.approx(10)
+    assert report["connector_heat_flow_w"] == pytest.approx(result.connector_heat_flow_w)
+    assert report["energy_balance_residual_w"] == pytest.approx(0, abs=1e-9)
+    assert report["connector_flows"][0]["outward_w"] == pytest.approx(
+        result.connector_flows[0].outward_w
+    )
+    assert report["connector_flows"][0]["solved_hot_c"] == pytest.approx(
+        result.connector_flows[0].solved_hot_temperature_c
+    )
     for flow in result.connector_flows:
         assert flow.outward_w == pytest.approx(
             flow.connector.conductance_w_per_k * (flow.assumed_hot_temperature_c - cold_c)
